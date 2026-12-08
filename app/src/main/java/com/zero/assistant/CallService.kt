@@ -102,7 +102,8 @@ class CallService : Service() {
 
     private fun ready() {
         try {
-            audio.start { chunk ->
+            val hd = getSharedPreferences("zero", Context.MODE_PRIVATE).getBoolean("hd", false)
+            audio.start(hd) { chunk ->
                 // while muted send silence, so the server still hears the turn end
                 client?.sendAudio(if (CallState.muted) ByteArray(chunk.size) else chunk)
             }

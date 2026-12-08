@@ -188,6 +188,10 @@ class MainActivity : Activity() {
                 android.R.layout.simple_spinner_dropdown_item, voices)
             setSelection(maxOf(0, voices.indexOf(prefs.getString("voice", CallService.DEFAULT_VOICE))))
         }
+        val hdBox = CheckBox(this).apply {
+            text = "HD সাউন্ড (ব্লুটুথে ফোনের মাইক ব্যবহার হবে)"
+            isChecked = prefs.getBoolean("hd", false)
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
@@ -195,6 +199,7 @@ class MainActivity : Activity() {
             addView(modelBox)
             addView(TextView(this@MainActivity).apply { text = "পুরুষ কণ্ঠ (পরের কল থেকে)" })
             addView(voiceBox)
+            addView(hdBox)
         }
         AlertDialog.Builder(this)
             .setTitle("সেটিংস")
@@ -205,6 +210,7 @@ class MainActivity : Activity() {
                     .putString("model", modelBox.text.toString().trim()
                         .removePrefix("models/").ifEmpty { CallService.DEFAULT_MODEL })
                     .putString("voice", voices[voiceBox.selectedItemPosition])
+                    .putBoolean("hd", hdBox.isChecked)
                     .apply()
                 Toast.makeText(this, "সেভ হয়েছে", Toast.LENGTH_SHORT).show()
             }

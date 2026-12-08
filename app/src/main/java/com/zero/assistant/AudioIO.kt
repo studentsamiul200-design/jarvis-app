@@ -15,6 +15,8 @@ class AudioIO(context: Context) {
     private val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val queue = LinkedBlockingQueue<ByteArray>()
     @Volatile private var running = false
+    @Volatile private var turn = 0
+    private var hd = false
     private var record: AudioRecord? = null
     private var track: AudioTrack? = null
     private var echo: AcousticEchoCanceler? = null
@@ -28,14 +30,20 @@ class AudioIO(context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun start(onChunk: (ByteArray) -> Unit) {
+    fun start(highQuality: Boolean, onChunk: (ByteArray) -> Unit) {
         if (running) return
-        manager.mode = AudioManager.MODE_IN_COMMUNICATION
-        route()
+        hd = highQuality
+        // HD plays like music: Android picks the output and no call processing is applied
+        if (!hd) {
+            manager.mode = AudioManager.MODE_IN_COMMUNICATION
+            route()
+        }
+        val source = if (hd) MediaRecorder.AudioSource.VOICE_RECOGNITION
+            else MediaRecorder.AudioSource.VOICE_COMMUNICATION
 
         val inMin = AudioRecord.getMinBufferSize(16000,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000,
+        val rec = AudioRecord(source, 16000,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(inMin, 6400))
         check(rec.state == AudioRecord.STATE_INITIALIZED) { "মাইক চালু করা যায়নি" }
         if (AcousticEchoCanceler.isAvailable()) {
@@ -46,15 +54,18 @@ class AudioIO(context: Context) {
             AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val out = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setUsage(if (hd) AudioAttributes.USAGE_MEDIA
+                    else AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setAudioFormat(AudioFormat.Builder()
                 .setSampleRate(24000)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-            .setBufferSizeInBytes(maxOf(outMin, 9600))
+            .setBufferSizeInBytes(maxOf(outMin * 2, if (Build.VERSION.SDK_INT >= 31) 24000 else 9600))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        // start after 100 ms of audio instead of waiting for the whole buffer
+        if (Build.VERSION.SDK_INT >= 31) out.setStartThresholdInFrames(2400)
 
         record = rec
         track = out
@@ -74,8 +85,12 @@ class AudioIO(context: Context) {
         playThread = thread {
             try {
                 while (running) {
+                    val starved = queue.isEmpty()
                     val data = queue.take()
-                    out.write(data, 0, data.size)
+                    val mine = turn
+                    // after a gap, let a few chunks collect so speech does not break up
+                    if (starved) Thread.sleep(120)
+                    if (mine == turn) out.write(data, 0, data.size)
                 }
             } catch (_: InterruptedException) {
             }
@@ -86,6 +101,7 @@ class AudioIO(context: Context) {
 
     /** The user started talking over the reply: drop what is still waiting. */
     fun interrupt() {
+        turn++
         queue.clear()
         track?.run { pause(); flush(); play() }
     }
@@ -102,12 +118,13 @@ class AudioIO(context: Context) {
         playThread?.join(500)
         echo?.release(); record?.release(); track?.release()
         echo = null; record = null; track = null
-        restoreRoute()
+        if (!hd) restoreRoute()
     }
 
     /** Bluetooth first, then a wired or USB headset, and the loudspeaker last. */
     @Suppress("DEPRECATION")
     private fun route() {
+        if (hd) return
         val wired = listOf(AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET)
         if (Build.VERSION.SDK_INT >= 31) {
