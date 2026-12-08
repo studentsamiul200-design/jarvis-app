@@ -193,6 +193,10 @@ class MainActivity : Activity() {
             text = "HD সাউন্ড (ব্লুটুথে ফোনের মাইক ব্যবহার হবে)"
             isChecked = prefs.getBoolean("hd", false)
         }
+        val searchBox = CheckBox(this).apply {
+            text = "Google Search (পেইড API key লাগতে পারে)"
+            isChecked = prefs.getBoolean("search", false)
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
@@ -201,6 +205,7 @@ class MainActivity : Activity() {
             addView(TextView(this@MainActivity).apply { text = "পুরুষ কণ্ঠ (পরের কল থেকে)" })
             addView(voiceBox)
             addView(hdBox)
+            addView(searchBox)
             addView(button(if (ControlService.instance != null) "ফোন কন্ট্রোল: চালু ✓"
                 else "ফোন কন্ট্রোল চালু করুন") { openAccessibility() })
         }
@@ -214,6 +219,7 @@ class MainActivity : Activity() {
                         .removePrefix("models/").ifEmpty { CallService.DEFAULT_MODEL })
                     .putString("voice", voices[voiceBox.selectedItemPosition])
                     .putBoolean("hd", hdBox.isChecked)
+                    .putBoolean("search", searchBox.isChecked)
                     .apply()
                 Toast.makeText(this, "সেভ হয়েছে", Toast.LENGTH_SHORT).show()
             }

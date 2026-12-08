@@ -91,6 +91,7 @@ class CallService : Service() {
             prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL,
             prefs.getString("voice", DEFAULT_VOICE) ?: DEFAULT_VOICE,
             resumeHandle,
+            prefs.getBoolean("search", false),
             object : LiveClient.Listener {
                 override fun onReady() = post { ready() }
                 override fun onAudio(data: ByteArray) = post { audio.play(data) }

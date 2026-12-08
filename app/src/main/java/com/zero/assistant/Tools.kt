@@ -115,7 +115,12 @@ class Tools(private val app: Context) {
         launch(Intent(app, BrowserActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             .putExtra("url", toUrl(query)))
-        return ok("browser ${launchNote()}")
+        val result = ok("browser ${launchNote()}")
+        ControlService.instance?.let {
+            Thread.sleep(3500) // give the page time to load
+            result.put("screen", screen(it).opt("elements"))
+        }
+        return result
     }
 
     private fun openChrome(query: String): JSONObject {
