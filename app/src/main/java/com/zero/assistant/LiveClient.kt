@@ -1,0 +1,122 @@
+package com.zero.assistant
+
+import android.util.Base64
+import okhttp3.*
+import okio.ByteString
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/** Raw WebSocket client for the Gemini Live API. */
+class LiveClient(
+    private val apiKey: String,
+    private val model: String,
+    private val listener: Listener
+) {
+    interface Listener {
+        fun onReady()
+        fun onAudio(data: ByteArray)
+        fun onInterrupted()
+        fun onText(who: String, text: String)
+        fun onClosed(reason: String)
+    }
+
+    private val http = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+    private var socket: WebSocket? = null
+    @Volatile private var ready = false
+    @Volatile private var closed = false
+
+    fun connect() {
+        val url = "https://generativelanguage.googleapis.com/ws/" +
+            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        val request = Request.Builder().url(url).header("x-goog-api-key", apiKey).build()
+        socket = http.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                Logs.add("সকেট খুলেছে, মডেল: $model")
+                webSocket.send(setupMessage())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) = handle(text)
+
+            // the server sends its JSON as binary frames
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(bytes.utf8())
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                finish("সার্ভার বন্ধ করেছে ($code) $reason")
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val http = response?.let { "HTTP ${it.code} " } ?: ""
+                finish("কানেকশন এরর: $http${t.javaClass.simpleName} ${t.message ?: ""}")
+            }
+        })
+    }
+
+    private fun setupMessage(): String {
+        val prompt = "Your name is ZERO. You are a helpful voice assistant. " +
+            "Reply in the language the user speaks; the user mostly speaks Bangla. " +
+            "Keep answers short and natural."
+        val setup = JSONObject()
+            .put("model", "models/$model")
+            .put("generationConfig", JSONObject()
+                .put("responseModalities", JSONArray().put("AUDIO")))
+            .put("systemInstruction", JSONObject()
+                .put("parts", JSONArray().put(JSONObject().put("text", prompt))))
+            .put("inputAudioTranscription", JSONObject())
+            .put("outputAudioTranscription", JSONObject())
+        return JSONObject().put("setup", setup).toString()
+    }
+
+    private fun handle(raw: String) {
+        if (closed) return
+        try {
+            val msg = JSONObject(raw)
+            if (msg.has("setupComplete")) {
+                ready = true
+                listener.onReady()
+                return
+            }
+            if (msg.has("error")) Logs.add("সার্ভার এরর: ${msg.get("error")}")
+            if (msg.has("goAway")) Logs.add("সেশন শিগগিরই শেষ হবে")
+            val content = msg.optJSONObject("serverContent") ?: return
+            if (content.optBoolean("interrupted")) listener.onInterrupted()
+            content.optJSONObject("inputTranscription")?.optString("text")
+                ?.takeIf { it.isNotEmpty() }?.let { listener.onText("আপনি", it) }
+            content.optJSONObject("outputTranscription")?.optString("text")
+                ?.takeIf { it.isNotEmpty() }?.let { listener.onText("ZERO", it) }
+            val parts = content.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
+            for (i in 0 until parts.length()) {
+                val data = parts.getJSONObject(i).optJSONObject("inlineData")?.optString("data")
+                if (!data.isNullOrEmpty()) listener.onAudio(Base64.decode(data, Base64.DEFAULT))
+            }
+        } catch (e: Exception) {
+            Logs.add("মেসেজ পড়া যায়নি: ${e.message}")
+        }
+    }
+
+    fun sendAudio(pcm: ByteArray) {
+        if (!ready || closed) return
+        val audio = JSONObject()
+            .put("data", Base64.encodeToString(pcm, Base64.NO_WRAP))
+            .put("mimeType", "audio/pcm;rate=16000")
+        socket?.send(JSONObject().put("realtimeInput", JSONObject().put("audio", audio)).toString())
+    }
+
+    private fun finish(reason: String) {
+        if (closed) return
+        closed = true
+        ready = false
+        listener.onClosed(reason)
+    }
+
+    fun close() {
+        closed = true
+        ready = false
+        socket?.close(1000, "stop")
+        socket = null
+    }
+}
