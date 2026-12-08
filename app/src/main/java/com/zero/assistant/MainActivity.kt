@@ -6,46 +6,64 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.os.Bundle
+import android.os.*
 import android.text.InputType
+import android.text.format.DateUtils
 import android.view.Gravity
-import android.view.WindowManager
+import android.view.View
 import android.widget.*
 
 class MainActivity : Activity() {
     private lateinit var arc: ArcView
     private lateinit var status: TextView
-    private lateinit var caption: TextView
-    private lateinit var toggle: Button
-    private lateinit var audio: AudioIO
-    private var client: LiveClient? = null
-    private var speaker = ""
+    private lateinit var callButton: Button
+    private lateinit var muteButton: Button
+    private lateinit var chatButton: Button
+    private lateinit var chatScroll: ScrollView
+    private lateinit var chatList: LinearLayout
 
     private val prefs by lazy { getSharedPreferences("zero", Context.MODE_PRIVATE) }
-    private val defaultModel = "gemini-4-live"
+    private val voices = arrayOf("Charon", "Orus", "Puck", "Fenrir")
+    private val handler = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            showStatus()
+            handler.postDelayed(this, 1000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        audio = AudioIO(this)
         val pad = (16 * resources.displayMetrics.density).toInt()
 
-        val logButton = Button(this).apply { text = "লগ"; setOnClickListener { showLogs() } }
-        val settingsButton = Button(this).apply { text = "⚙"; setOnClickListener { showSettings() } }
         val top = LinearLayout(this).apply {
             gravity = Gravity.END
-            addView(logButton)
-            addView(settingsButton)
+            addView(button("লগ") { showLogs() })
+            addView(button("⚙") { showSettings() })
         }
         arc = ArcView(this)
-        status = label("বন্ধ আছে", 18f)
-        caption = label("", 15f).apply { maxLines = 4 }
-        toggle = Button(this).apply {
-            text = "START"
-            textSize = 20f
-            setOnClickListener { if (client == null) startSession() else stopSession("বন্ধ আছে") }
+        status = TextView(this).apply {
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(0, 12, 0, 12)
         }
+        muteButton = button("মিউট") { send(CallService.MUTE) }
+        callButton = button("START") { if (CallState.active) send(CallService.END) else startCall() }
+        val controls = LinearLayout(this).apply {
+            addView(muteButton, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(callButton, LinearLayout.LayoutParams(0, -2, 2f))
+        }
+        chatList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        chatScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.rgb(16, 24, 34))
+            addView(chatList)
+        }
+        chatButton = button("💬 চ্যাট দেখুন") { toggleChat() }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -55,83 +73,103 @@ class MainActivity : Activity() {
             addView(top, LinearLayout.LayoutParams(-1, -2))
             addView(arc, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(status, LinearLayout.LayoutParams(-1, -2))
-            addView(caption, LinearLayout.LayoutParams(-1, -2))
-            addView(toggle, LinearLayout.LayoutParams(-1, -2))
+            addView(controls, LinearLayout.LayoutParams(-1, -2))
+            addView(chatButton, LinearLayout.LayoutParams(-1, -2))
+            addView(chatScroll, LinearLayout.LayoutParams(-1, 0, 1.4f))
         }
         setContentView(root)
     }
 
-    private fun label(value: String, size: Float) = TextView(this).apply {
-        text = value
-        textSize = size
-        gravity = Gravity.CENTER
-        setTextColor(Color.WHITE)
-        setPadding(0, 12, 0, 12)
+    private fun button(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setOnClickListener { action() }
     }
 
-    private fun startSession() {
-        val key = prefs.getString("key", "").orEmpty()
-        if (key.isEmpty()) { showSettings(); return }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
-        val model = prefs.getString("model", defaultModel) ?: defaultModel
-        status.text = "কানেক্ট হচ্ছে..."
-        toggle.text = "STOP"
-        caption.text = ""
-        speaker = ""
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        var current: LiveClient? = null
-        // ignore late events from a session that was already stopped
-        fun ui(block: () -> Unit) = runOnUiThread { if (client === current) block() }
-
-        current = LiveClient(key, model, object : LiveClient.Listener {
-            override fun onReady() = ui {
-                try {
-                    val target = current!!
-                    audio.start { target.sendAudio(it) }
-                    arc.active = true
-                    status.text = "শুনছি, কথা বলুন"
-                    Logs.add("সেশন রেডি")
-                } catch (e: Exception) {
-                    Logs.add("অডিও এরর: ${e.message}")
-                    stopSession("অডিও এরর, লগ দেখুন")
-                }
-            }
-
-            override fun onAudio(data: ByteArray) = ui { audio.play(data) }
-
-            override fun onInterrupted() = ui { audio.interrupt() }
-
-            override fun onText(who: String, text: String) = ui {
-                if (who != speaker) { speaker = who; caption.text = "$who: " }
-                caption.text = (caption.text.toString() + text).takeLast(160)
-            }
-
-            override fun onClosed(reason: String) = ui {
-                Logs.add(reason)
-                stopSession("কানেকশন বন্ধ, লগ দেখুন")
-            }
-        })
-        client = current
-        try {
-            current?.connect()
-        } catch (e: Exception) {
-            Logs.add("শুরু করা যায়নি: ${e.javaClass.simpleName}. API key ঠিক আছে কিনা দেখুন")
-            stopSession("শুরু হয়নি, লগ দেখুন")
-        }
+    override fun onStart() {
+        super.onStart()
+        CallState.onChange = { render() }
+        render()
+        handler.post(tick)
     }
 
-    private fun stopSession(message: String) {
-        client?.close()
-        client = null
-        audio.stop()
-        arc.active = false
-        status.text = message
-        toggle.text = "START"
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    override fun onStop() {
+        super.onStop()
+        // the call itself keeps running in CallService
+        CallState.onChange = null
+        handler.removeCallbacks(tick)
+    }
+
+    private fun render() {
+        showStatus()
+        arc.active = CallState.connected
+        callButton.text = if (CallState.active) "STOP" else "START"
+        muteButton.isEnabled = CallState.active
+        muteButton.text = if (CallState.muted) "আনমিউট" else "মিউট"
+        renderChat()
+    }
+
+    private fun showStatus() {
+        var text = CallState.status
+        if (CallState.active && CallState.startedAt > 0) {
+            val seconds = (SystemClock.elapsedRealtime() - CallState.startedAt) / 1000
+            text += "  " + DateUtils.formatElapsedTime(seconds)
+        }
+        status.text = text
+    }
+
+    private fun toggleChat() {
+        val open = chatScroll.visibility != View.VISIBLE
+        chatScroll.visibility = if (open) View.VISIBLE else View.GONE
+        chatButton.text = if (open) "চ্যাট লুকান" else "💬 চ্যাট দেখুন"
+        renderChat()
+    }
+
+    private fun renderChat() {
+        if (chatScroll.visibility != View.VISIBLE) return
+        val messages = CallState.chat
+        while (chatList.childCount < messages.size) {
+            chatList.addView(TextView(this).apply {
+                textSize = 15f
+                setPadding(24, 12, 24, 12)
+                setTextIsSelectable(true)
+            })
+        }
+        messages.forEachIndexed { i, message ->
+            val view = chatList.getChildAt(i) as TextView
+            val line = "${message.who}: ${message.text.trim()}"
+            if (view.text.toString() != line) {
+                view.text = line
+                view.setTextColor(
+                    if (message.who == "ZERO") Color.rgb(0, 229, 255) else Color.WHITE)
+            }
+        }
+        chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun send(action: String) {
+        startService(Intent(this, CallService::class.java).setAction(action))
+    }
+
+    private fun startCall() {
+        if (prefs.getString("key", "").isNullOrEmpty()) { showSettings(); return }
+        val wanted = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) launchCall() else requestPermissions(missing.toTypedArray(), 1)
+    }
+
+    private fun launchCall() {
+        startForegroundService(Intent(this, CallService::class.java).setAction(CallService.START))
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        if (results.isEmpty()) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            launchCall()
+        } else {
+            Logs.add("মাইক পারমিশন দেওয়া হয়নি")
+        }
     }
 
     private fun showSettings() {
@@ -143,13 +181,20 @@ class MainActivity : Activity() {
         val modelBox = EditText(this).apply {
             hint = "মডেলের নাম"
             setSingleLine()
-            setText(prefs.getString("model", defaultModel))
+            setText(prefs.getString("model", CallService.DEFAULT_MODEL))
+        }
+        val voiceBox = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item, voices)
+            setSelection(maxOf(0, voices.indexOf(prefs.getString("voice", CallService.DEFAULT_VOICE))))
         }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
             addView(keyBox)
             addView(modelBox)
+            addView(TextView(this@MainActivity).apply { text = "পুরুষ কণ্ঠ (পরের কল থেকে)" })
+            addView(voiceBox)
         }
         AlertDialog.Builder(this)
             .setTitle("সেটিংস")
@@ -158,7 +203,8 @@ class MainActivity : Activity() {
                 prefs.edit()
                     .putString("key", keyBox.text.toString().trim())
                     .putString("model", modelBox.text.toString().trim()
-                        .removePrefix("models/").ifEmpty { defaultModel })
+                        .removePrefix("models/").ifEmpty { CallService.DEFAULT_MODEL })
+                    .putString("voice", voices[voiceBox.selectedItemPosition])
                     .apply()
                 Toast.makeText(this, "সেভ হয়েছে", Toast.LENGTH_SHORT).show()
             }
@@ -182,15 +228,5 @@ class MainActivity : Activity() {
             .setNeutralButton("Clear") { _, _ -> Logs.clear() }
             .setNegativeButton("Close", null)
             .show()
-    }
-
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startSession()
-        else Logs.add("মাইক পারমিশন দেওয়া হয়নি")
-    }
-
-    override fun onStop() {
-        super.onStop()
-        if (client != null) stopSession("বন্ধ আছে")
     }
 }

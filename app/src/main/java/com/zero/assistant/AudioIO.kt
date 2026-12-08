@@ -5,6 +5,8 @@ import android.content.Context
 import android.media.*
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 
@@ -19,10 +21,17 @@ class AudioIO(context: Context) {
     private var recordThread: Thread? = null
     private var playThread: Thread? = null
 
+    // re-route when Bluetooth or a headset is connected or removed during a call
+    private val devices = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { if (running) route() }
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) { if (running) route() }
+    }
+
     @SuppressLint("MissingPermission")
     fun start(onChunk: (ByteArray) -> Unit) {
         if (running) return
-        routeToSpeaker()
+        manager.mode = AudioManager.MODE_IN_COMMUNICATION
+        route()
 
         val inMin = AudioRecord.getMinBufferSize(16000,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -50,6 +59,7 @@ class AudioIO(context: Context) {
         record = rec
         track = out
         running = true
+        manager.registerAudioDeviceCallback(devices, Handler(Looper.getMainLooper()))
         rec.startRecording()
         out.play()
 
@@ -83,6 +93,7 @@ class AudioIO(context: Context) {
     fun stop() {
         if (!running) return
         running = false
+        manager.unregisterAudioDeviceCallback(devices)
         queue.clear()
         runCatching { record?.stop() }
         runCatching { track?.pause(); track?.flush() }
@@ -94,29 +105,41 @@ class AudioIO(context: Context) {
         restoreRoute()
     }
 
+    /** Bluetooth first, then a wired or USB headset, and the loudspeaker last. */
     @Suppress("DEPRECATION")
-    private fun routeToSpeaker() {
-        manager.mode = AudioManager.MODE_IN_COMMUNICATION
-        // keep a connected headset; otherwise use the loudspeaker
-        val headset = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
-            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-        }
-        if (headset) return
+    private fun route() {
+        val wired = listOf(AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET)
         if (Build.VERSION.SDK_INT >= 31) {
-            manager.availableCommunicationDevices
-                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                ?.let { manager.setCommunicationDevice(it) }
+            val order = listOf(AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO) + wired + AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            val available = manager.availableCommunicationDevices
+            val target = order.firstNotNullOfOrNull { type -> available.firstOrNull { it.type == type } }
+                ?: return
+            val ok = manager.setCommunicationDevice(target)
+            Logs.add("অডিও: ${target.productName} (টাইপ ${target.type}) ${if (ok) "চালু" else "ব্যর্থ"}")
         } else {
-            manager.isSpeakerphoneOn = true
+            val types = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+            if (AudioDeviceInfo.TYPE_BLUETOOTH_SCO in types) {
+                manager.isSpeakerphoneOn = false
+                manager.startBluetoothSco()
+                manager.isBluetoothScoOn = true
+                Logs.add("অডিও: ব্লুটুথ")
+            } else {
+                manager.isSpeakerphoneOn = types.none { it in wired }
+            }
         }
     }
 
     @Suppress("DEPRECATION")
     private fun restoreRoute() {
-        if (Build.VERSION.SDK_INT >= 31) manager.clearCommunicationDevice()
-        else manager.isSpeakerphoneOn = false
+        if (Build.VERSION.SDK_INT >= 31) {
+            manager.clearCommunicationDevice()
+        } else {
+            manager.stopBluetoothSco()
+            manager.isBluetoothScoOn = false
+            manager.isSpeakerphoneOn = false
+        }
         manager.mode = AudioManager.MODE_NORMAL
     }
 }

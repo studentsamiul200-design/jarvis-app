@@ -11,6 +11,8 @@ import java.util.concurrent.TimeUnit
 class LiveClient(
     private val apiKey: String,
     private val model: String,
+    private val voice: String,
+    private val resumeHandle: String?,
     private val listener: Listener
 ) {
     interface Listener {
@@ -18,6 +20,8 @@ class LiveClient(
         fun onAudio(data: ByteArray)
         fun onInterrupted()
         fun onText(who: String, text: String)
+        fun onTurnComplete()
+        fun onResumeHandle(handle: String)
         fun onClosed(reason: String)
     }
 
@@ -59,11 +63,19 @@ class LiveClient(
     private fun setupMessage(): String {
         val prompt = "Your name is ZERO. You are a helpful voice assistant. " +
             "Reply in the language the user speaks; the user mostly speaks Bangla. " +
-            "Keep answers short and natural."
+            "Keep answers short and natural, like a phone call. " +
+            "You are male; use masculine forms where a language has them."
+        val speech = JSONObject().put("voiceConfig", JSONObject()
+            .put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)))
+        val resumption = JSONObject()
+        resumeHandle?.let { resumption.put("handle", it) }
         val setup = JSONObject()
             .put("model", "models/$model")
             .put("generationConfig", JSONObject()
-                .put("responseModalities", JSONArray().put("AUDIO")))
+                .put("responseModalities", JSONArray().put("AUDIO"))
+                .put("speechConfig", speech))
+            .put("sessionResumption", resumption)
+            .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
             .put("systemInstruction", JSONObject()
                 .put("parts", JSONArray().put(JSONObject().put("text", prompt))))
             .put("inputAudioTranscription", JSONObject())
@@ -81,18 +93,23 @@ class LiveClient(
                 return
             }
             if (msg.has("error")) Logs.add("সার্ভার এরর: ${msg.get("error")}")
-            if (msg.has("goAway")) Logs.add("সেশন শিগগিরই শেষ হবে")
+            if (msg.has("goAway")) Logs.add("কানেকশন শিগগিরই নতুন করে হবে")
+            msg.optJSONObject("sessionResumptionUpdate")?.let {
+                val handle = it.optString("newHandle")
+                if (it.optBoolean("resumable") && handle.isNotEmpty()) listener.onResumeHandle(handle)
+            }
             val content = msg.optJSONObject("serverContent") ?: return
             if (content.optBoolean("interrupted")) listener.onInterrupted()
             content.optJSONObject("inputTranscription")?.optString("text")
                 ?.takeIf { it.isNotEmpty() }?.let { listener.onText("আপনি", it) }
             content.optJSONObject("outputTranscription")?.optString("text")
                 ?.takeIf { it.isNotEmpty() }?.let { listener.onText("ZERO", it) }
-            val parts = content.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
-            for (i in 0 until parts.length()) {
-                val data = parts.getJSONObject(i).optJSONObject("inlineData")?.optString("data")
+            val parts = content.optJSONObject("modelTurn")?.optJSONArray("parts")
+            for (i in 0 until (parts?.length() ?: 0)) {
+                val data = parts!!.getJSONObject(i).optJSONObject("inlineData")?.optString("data")
                 if (!data.isNullOrEmpty()) listener.onAudio(Base64.decode(data, Base64.DEFAULT))
             }
+            if (content.optBoolean("turnComplete")) listener.onTurnComplete()
         } catch (e: Exception) {
             Logs.add("মেসেজ পড়া যায়নি: ${e.message}")
         }
