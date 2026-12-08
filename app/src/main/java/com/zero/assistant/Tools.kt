@@ -13,8 +13,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** The functions Gemini may call. execute() must run on a background thread. */
-class Tools(private val app: Context) {
+class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit) {
     private var lastNodes: List<AccessibilityNodeInfo> = emptyList()
+    private var imageScale = 1f
+    private val quick = Quick(app)
 
     companion object {
         private fun fn(name: String, description: String, vararg params: Pair<String, String>,
@@ -37,7 +39,8 @@ class Tools(private val app: Context) {
                 "query" to "STRING", required = listOf("query")))
             .put(fn("read_screen", "List what is on the screen now, with an id for every element."))
             .put(fn("tap", "Tap an element by id or visible text, or a point x,y.",
-                "id" to "INTEGER", "text" to "STRING", "x" to "INTEGER", "y" to "INTEGER"))
+                "id" to "INTEGER", "text" to "STRING", "x" to "INTEGER", "y" to "INTEGER",
+                "from_image" to "BOOLEAN"))
             .put(fn("long_press", "Long press an element by id or visible text, or a point x,y.",
                 "id" to "INTEGER", "text" to "STRING", "x" to "INTEGER", "y" to "INTEGER"))
             .put(fn("type_text", "Write into a text field. submit=true presses enter or search. append=true keeps the old text.",
@@ -54,11 +57,26 @@ class Tools(private val app: Context) {
                 "start" to "STRING", "end" to "STRING", required = listOf("start")))
             .put(fn("paste", "Paste the clipboard into the focused field or the field with this id.",
                 "id" to "INTEGER"))
+            .put(fn("go_to_bottom", "Scroll to the very end. Always use before reading the last or newest message."))
+            .put(fn("look_screen", "Get a picture of the screen. Use when read_screen shows little or nothing."))
+            .put(fn("torch", "Turn the flashlight on or off.", "on" to "BOOLEAN", required = listOf("on")))
+            .put(fn("volume", "Sound volume. stream: media, ring, alarm or call (your own voice). Give percent, or change: up, down, mute.",
+                "stream" to "STRING", "percent" to "INTEGER", "change" to "STRING"))
+            .put(fn("brightness", "Screen brightness. Give percent, or change: up or down.",
+                "percent" to "INTEGER", "change" to "STRING"))
+            .put(fn("auto_rotate", "Turn auto rotate on or off.", "on" to "BOOLEAN", required = listOf("on")))
+            .put(fn("take_screenshot", "Save a screenshot to the phone."))
+            .put(fn("quick_setting", "Use a button of the quick settings panel. name: wifi, bluetooth, location, mobile_data, hotspot, eye_comfort, quick_share, or the label of any other button. state: on, off or toggle.",
+                "name" to "STRING", "state" to "STRING", "confirmed" to "BOOLEAN",
+                required = listOf("name")))
 
-        private val riskyWords = setOf("send", "pay", "payment", "delete", "remove", "buy",
+        private val riskyWords = setOf("pay", "payment", "delete", "remove", "buy",
             "purchase", "order", "checkout", "confirm", "transfer", "uninstall", "post",
             "publish", "call", "submit")
-        private val riskyBangla = listOf("পাঠা", "মুছ", "ডিলিট", "পেমেন্ট", "কিনুন", "অর্ডার", "নিশ্চিত")
+        private val riskyBangla = listOf("মুছ", "ডিলিট", "পেমেন্ট", "কিনুন", "অর্ডার", "নিশ্চিত")
+        private val moneyApps = listOf("bkash", "nagad", "konasl", "upay", "rocket", "bank",
+            "wallet", "paypal", "paisa")
+        private val moneyWords = listOf("money", "pay", "টাকা", "পেমেন্ট", "cash out")
         private val messagingApps = listOf("whatsapp", "orca", "telegram", "messaging", "mms",
             "imo", "android.gm", "viber", "signal", "instagram")
     }
@@ -68,6 +86,10 @@ class Tools(private val app: Context) {
             "open_app" -> openApp(args.getString("name"))
             "open_browser" -> openBrowser(args.getString("query"))
             "chrome_search" -> openChrome(args.getString("query"))
+            "torch" -> quick.torch(args.getBoolean("on"))
+            "volume" -> quick.volume(args)
+            "brightness" -> quick.brightness(args)
+            "auto_rotate" -> quick.autoRotate(args.getBoolean("on"))
             else -> control(name, args)
         }
     } catch (e: Exception) {
@@ -117,7 +139,8 @@ class Tools(private val app: Context) {
             .putExtra("url", toUrl(query)))
         val result = ok("browser ${launchNote()}")
         ControlService.instance?.let {
-            Thread.sleep(3500) // give the page time to load
+            Thread.sleep(1200) // let the page start loading
+            it.settle(3000)
             result.put("screen", screen(it).opt("elements"))
         }
         return result
@@ -134,8 +157,18 @@ class Tools(private val app: Context) {
         if (app.getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
             return error("The phone is locked.")
         }
+        // the keyboard hides part of the screen: one back press closes it
+        if (name in listOf("read_screen", "tap", "long_press", "scroll", "swipe",
+                "go_to_bottom", "look_screen") && service.keyboardVisible()) {
+            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            service.settle(900)
+        }
         val result = when (name) {
             "read_screen" -> return screen(service)
+            "look_screen" -> return look(service)
+            "quick_setting" -> return quick.quickSetting(service, args)
+            "take_screenshot" -> return quick.screenshot(service)
+            "go_to_bottom" -> goToBottom(service)
             "tap" -> press(service, args, false)
             "long_press" -> press(service, args, true)
             "type_text" -> type(service, args)
@@ -149,7 +182,8 @@ class Tools(private val app: Context) {
         }
         // let the screen settle and show the model what happened
         if (result.optBoolean("ok")) {
-            Thread.sleep(800)
+            service.settle()
+            result.put("app", service.frontApp())
             result.put("screen", screen(service).opt("elements"))
         }
         return result
@@ -172,26 +206,65 @@ class Tools(private val app: Context) {
     }
 
     private fun screen(service: ControlService): JSONObject {
-        lastNodes = service.nodes().filter {
+        val useful = service.nodes().filter {
             it.isClickable || it.isEditable || it.isScrollable || ownLabel(it).isNotEmpty()
-        }.take(150)
+        }
+        // on long screens keep the top bar and, above all, the newest content at the end
+        lastNodes = if (useful.size <= 200) useful else useful.take(40) + useful.takeLast(160)
         val list = JSONArray()
         lastNodes.forEachIndexed { id, node ->
             val (x, y) = service.center(node)
-            val item = JSONObject().put("id", id).put("x", x.toInt()).put("y", y.toInt())
-            val text = label(node)
-            if (text.isNotEmpty()) item.put("text", text.take(120))
-            when {
-                node.isPassword -> item.put("type", "password")
-                node.isEditable -> item.put("type", "input")
-                node.isClickable -> item.put("type", "button")
-                node.isScrollable -> item.put("type", "scroll")
+            val type = when {
+                node.isPassword -> "password"
+                node.isEditable -> "input"
+                node.isClickable -> "button"
+                node.isScrollable -> "scroll"
+                else -> "text"
             }
-            val viewId = node.viewIdResourceName?.substringAfterLast('/')
-            if (text.isEmpty() && viewId != null) item.put("name", viewId)
-            list.put(item)
+            var text = label(node).take(160)
+            if (text.isEmpty()) text = node.viewIdResourceName?.substringAfterLast('/') ?: ""
+            // one short line per element keeps replies fast
+            list.put("$id $type \"$text\" @${x.toInt()},${y.toInt()}")
         }
-        return JSONObject().put("ok", true).put("elements", list)
+        return JSONObject().put("ok", true).put("app", service.frontApp()).put("elements", list)
+    }
+
+    private fun signature(service: ControlService): String =
+        service.nodes().joinToString("|") {
+            val (_, y) = service.center(it)
+            ownLabel(it) + "@" + y.toInt()
+        }
+
+    private fun goToBottom(service: ControlService): JSONObject {
+        val size = service.resources.displayMetrics
+        val x = size.widthPixels / 2f
+        val h = size.heightPixels.toFloat()
+        var before = signature(service)
+        repeat(15) {
+            if (!CallState.active) return error("stopped")
+            service.gesture(x, h * 0.72f, x, h * 0.25f, 200)
+            service.settle(900)
+            val after = signature(service)
+            if (after == before) return ok("at the bottom; the newest content is at the end of the list")
+            before = after
+        }
+        return ok("scrolled far, but there may still be more below")
+    }
+
+    private fun look(service: ControlService): JSONObject {
+        if (!app.getSharedPreferences("zero", Context.MODE_PRIVATE).getBoolean("picture", true)) {
+            return error("The user turned screen pictures off in settings.")
+        }
+        if (moneyApps.any { service.frontApp().lowercase().contains(it) }) {
+            return error("ZERO does not take pictures of banking or payment apps.")
+        }
+        val (jpeg, scale) = service.picture()
+            ?: return error("Android did not allow a picture of this screen")
+        imageScale = scale
+        sendImage(jpeg)
+        Thread.sleep(300)
+        return ok("The picture was sent to you. To tap something in it, give x,y in picture " +
+            "pixels with from_image=true.")
     }
 
     private fun byId(args: JSONObject): AccessibilityNodeInfo? =
@@ -202,6 +275,12 @@ class Tools(private val app: Context) {
         return lower.split(Regex("[^\\p{L}\\p{M}]+")).any { it in riskyWords } ||
             riskyBangla.any { lower.contains(it) }
     }
+
+    private val askFirst = "The user has not said to send. Ask them; they only need to say 'send'."
+
+    private fun isSend(text: String): Boolean =
+        text.split(Regex("[^\\p{L}\\p{M}]+")).any { it == "send" } ||
+            text.contains("সেন্ড") || text.contains("পাঠা")
 
     private fun press(service: ControlService, args: JSONObject, long: Boolean): JSONObject {
         var node = byId(args)
@@ -225,8 +304,9 @@ class Tools(private val app: Context) {
             y = point.second
         } else {
             if (!args.has("x") || !args.has("y")) return error("give id, text or x and y")
-            x = args.getInt("x").toFloat()
-            y = args.getInt("y").toFloat()
+            val scale = if (args.optBoolean("from_image")) imageScale else 1f
+            x = args.getInt("x") / scale
+            y = args.getInt("y") / scale
             // find what is under the point, so risky buttons are still noticed
             node = service.nodes().lastOrNull {
                 val box = android.graphics.Rect()
@@ -240,8 +320,16 @@ class Tools(private val app: Context) {
         }
         val words = listOfNotNull(node, clickable)
             .joinToString(" ") { label(it) + " " + (it.viewIdResourceName?.substringAfterLast('/') ?: "") }
-        if (isRisky(words) && !service.confirm("ZERO \"${words.trim().take(60)}\" চাপতে চায়। অনুমতি দেবেন?")) {
-            return error("the user did not allow this")
+        val front = service.frontApp().lowercase()
+        val lower = words.lowercase()
+        val money = moneyApps.any { front.contains(it) } && (isSend(lower) || isRisky(lower)) ||
+            isSend(lower) && moneyWords.any { lower.contains(it) }
+        if (money || isRisky(lower)) {
+            if (!service.confirm("ZERO \"${words.trim().take(60)}\" চাপতে চায়। অনুমতি দেবেন?")) {
+                return error("the user did not allow this")
+            }
+        } else if (isSend(lower) && !long && !CallState.takeSendOrder()) {
+            return error(askFirst)
         }
         val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
         val done = clickable?.performAction(action) == true ||
@@ -269,9 +357,8 @@ class Tools(private val app: Context) {
         }
         if (args.optBoolean("submit")) {
             val target = field.packageName?.toString() ?: ""
-            if (messagingApps.any { target.contains(it) } &&
-                !service.confirm("ZERO লেখাটা পাঠাতে চায়:\n${value.take(200)}")) {
-                return error("typed, but the user did not allow sending")
+            if (messagingApps.any { target.contains(it) } && !CallState.takeSendOrder()) {
+                return error("typed, but not sent. $askFirst")
             }
             Thread.sleep(300)
             field.refresh()
@@ -310,7 +397,13 @@ class Tools(private val app: Context) {
             "notifications" -> AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
             else -> return error("unknown key")
         }
-        return if (service.performGlobalAction(action)) ok(key) else error("could not press $key")
+        val before = if (key == "back") signature(service) else ""
+        if (!service.performGlobalAction(action)) return error("could not press $key")
+        service.settle()
+        if (key == "back" && signature(service) == before) {
+            return error("The screen did not change. Look for a close or X button, or press home.")
+        }
+        return ok(key)
     }
 
     private fun closeApp(service: ControlService): JSONObject {

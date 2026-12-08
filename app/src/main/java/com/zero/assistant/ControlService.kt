@@ -3,6 +3,7 @@ package com.zero.assistant
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -10,6 +11,11 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.Display
+import android.view.accessibility.AccessibilityWindowInfo
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executor
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -29,13 +35,16 @@ class ControlService : AccessibilityService() {
 
     private val main = Handler(Looper.getMainLooper())
     private var stopButton: View? = null
+    @Volatile private var lastChange = 0L
 
     override fun onServiceConnected() {
         instance = this
         if (CallState.active) showStopButton(true)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        lastChange = SystemClock.uptimeMillis()
+    }
     override fun onInterrupt() {}
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -115,12 +124,61 @@ class ControlService : AccessibilityService() {
     fun nodes(): List<AccessibilityNodeInfo> {
         val result = ArrayList<AccessibilityNodeInfo>()
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 40 || result.size >= 400) return
+            if (node == null || depth > 80 || result.size >= 2000) return
             if (node.isVisibleToUser) result.add(node)
             for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
         }
-        walk(rootInActiveWindow, 0)
+        val front = rootInActiveWindow
+        walk(front, 0)
+        // some apps draw their content in a second window
+        if (result.count { it.text != null || it.contentDescription != null } < 5) {
+            for (window in windows) {
+                if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val root = window.root ?: continue
+                if (root != front) walk(root, 0)
+            }
+        }
         return result
+    }
+
+    fun frontApp(): String = rootInActiveWindow?.packageName?.toString() ?: ""
+
+    fun keyboardVisible(): Boolean =
+        windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+
+    /** Waits until the screen stops changing, instead of a fixed pause. */
+    fun settle(maxMillis: Long = 1200) {
+        val start = SystemClock.uptimeMillis()
+        Thread.sleep(200)
+        while (SystemClock.uptimeMillis() - start < maxMillis &&
+            SystemClock.uptimeMillis() - lastChange < 250) Thread.sleep(50)
+    }
+
+    /** JPEG of the screen and how much it was shrunk. Null if Android refuses. */
+    fun picture(): Pair<ByteArray, Float>? {
+        if (Build.VERSION.SDK_INT < 30) return null
+        val latch = CountDownLatch(1)
+        var bitmap: Bitmap? = null
+        takeScreenshot(Display.DEFAULT_DISPLAY, Executor { main.post(it) },
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val buffer = screenshot.hardwareBuffer
+                    bitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                        ?.copy(Bitmap.Config.ARGB_8888, false)
+                    buffer.close()
+                    latch.countDown()
+                }
+
+                override fun onFailure(errorCode: Int) = latch.countDown()
+            })
+        latch.await(3, TimeUnit.SECONDS)
+        val full = bitmap ?: return null
+        val scale = minOf(1f, 1280f / full.height)
+        val small = Bitmap.createScaledBitmap(full,
+            (full.width * scale).toInt(), (full.height * scale).toInt(), true)
+        val out = ByteArrayOutputStream()
+        small.compress(Bitmap.CompressFormat.JPEG, 70, out)
+        return out.toByteArray() to scale
     }
 
     fun center(node: AccessibilityNodeInfo): Pair<Float, Float> {

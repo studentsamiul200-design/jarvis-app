@@ -37,7 +37,7 @@ class CallService : Service() {
     override fun onCreate() {
         super.onCreate()
         audio = AudioIO(this)
-        tools = Tools(applicationContext)
+        tools = Tools(applicationContext) { client?.sendImage(it) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -97,7 +97,10 @@ class CallService : Service() {
                 override fun onAudio(data: ByteArray) = post { audio.play(data) }
                 override fun onInterrupted() = post { audio.interrupt(); CallState.endTurn() }
                 override fun onTurnComplete() = post { CallState.endTurn() }
-                override fun onText(who: String, text: String) = post { CallState.addText(who, text) }
+                override fun onText(who: String, text: String) = post {
+                    if (who != "ZERO") CallState.hear(text)
+                    CallState.addText(who, text)
+                }
                 override fun onResumeHandle(handle: String) = post { resumeHandle = handle }
                 override fun onClosed(reason: String) = post { dropped(reason) }
                 override fun onToolCall(id: String, name: String, args: JSONObject) =

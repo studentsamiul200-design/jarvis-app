@@ -197,6 +197,10 @@ class MainActivity : Activity() {
             text = "Google Search (পেইড API key লাগতে পারে)"
             isChecked = prefs.getBoolean("search", false)
         }
+        val pictureBox = CheckBox(this).apply {
+            text = "দরকারে স্ক্রিনের ছবি দেখতে দিন (Google-এ যাবে)"
+            isChecked = prefs.getBoolean("picture", true)
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
@@ -206,6 +210,7 @@ class MainActivity : Activity() {
             addView(voiceBox)
             addView(hdBox)
             addView(searchBox)
+            addView(pictureBox)
             addView(button(if (ControlService.instance != null) "ফোন কন্ট্রোল: চালু ✓"
                 else "ফোন কন্ট্রোল চালু করুন") { openAccessibility() })
         }
@@ -220,6 +225,7 @@ class MainActivity : Activity() {
                     .putString("voice", voices[voiceBox.selectedItemPosition])
                     .putBoolean("hd", hdBox.isChecked)
                     .putBoolean("search", searchBox.isChecked)
+                    .putBoolean("picture", pictureBox.isChecked)
                     .apply()
                 Toast.makeText(this, "সেভ হয়েছে", Toast.LENGTH_SHORT).show()
             }
