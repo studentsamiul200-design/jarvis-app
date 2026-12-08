@@ -4,7 +4,7 @@ package com.zero.assistant
 object CallState {
     class Message(val who: String, var text: String, var done: Boolean = false)
 
-    var active = false
+    @Volatile var active = false
     var connected = false
     var muted = false
     var status = "বন্ধ আছে"

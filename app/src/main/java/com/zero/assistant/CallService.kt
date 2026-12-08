@@ -5,6 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.*
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /** Keeps the call alive while the app is in the background or the screen is off. */
 class CallService : Service() {
@@ -24,12 +27,17 @@ class CallService : Service() {
     private var retries = 0
     private var readyAt = 0L
     private val reconnect = Runnable { connect() }
+    private lateinit var tools: Tools
+    // one action at a time, in the order the model asked
+    private val worker = Executors.newSingleThreadExecutor()
+    private val cancelled: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         audio = AudioIO(this)
+        tools = Tools(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -63,6 +71,7 @@ class CallService : Service() {
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "zero:call")
             .apply { acquire(60 * 60 * 1000L) }
+        ControlService.instance?.showStopButton(true)
         CallState.status = "কল যাচ্ছে..."
         CallState.changed()
         connect()
@@ -90,6 +99,9 @@ class CallService : Service() {
                 override fun onText(who: String, text: String) = post { CallState.addText(who, text) }
                 override fun onResumeHandle(handle: String) = post { resumeHandle = handle }
                 override fun onClosed(reason: String) = post { dropped(reason) }
+                override fun onToolCall(id: String, name: String, args: JSONObject) =
+                    post { runTool(current, id, name, args) }
+                override fun onToolCancelled(ids: List<String>) = post { cancelled.addAll(ids) }
             })
         client = current
         try {
@@ -97,6 +109,16 @@ class CallService : Service() {
         } catch (e: Exception) {
             Logs.add("শুরু করা যায়নি: ${e.javaClass.simpleName}. API key ঠিক আছে কিনা দেখুন")
             end("শুরু হয়নি, লগ দেখুন")
+        }
+    }
+
+    private fun runTool(source: LiveClient?, id: String, name: String, args: JSONObject) {
+        Logs.add("টুল: $name")
+        worker.execute {
+            if (!CallState.active || cancelled.contains(id)) return@execute
+            val result = tools.execute(name, args)
+            if (!result.optBoolean("ok")) Logs.add("টুল $name: ${result.optString("error")}")
+            if (!cancelled.contains(id) && client === source) source?.sendToolResponse(id, name, result)
         }
     }
 
@@ -142,6 +164,8 @@ class CallService : Service() {
         client?.close()
         client = null
         audio.stop()
+        ControlService.instance?.showStopButton(false)
+        cancelled.clear()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         CallState.active = false
@@ -179,6 +203,7 @@ class CallService : Service() {
 
     override fun onDestroy() {
         if (CallState.active) end("কল শেষ")
+        worker.shutdownNow()
         super.onDestroy()
     }
 }

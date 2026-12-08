@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.*
+import android.provider.Settings
 import android.text.InputType
 import android.text.format.DateUtils
 import android.view.Gravity
@@ -200,10 +201,12 @@ class MainActivity : Activity() {
             addView(TextView(this@MainActivity).apply { text = "পুরুষ কণ্ঠ (পরের কল থেকে)" })
             addView(voiceBox)
             addView(hdBox)
+            addView(button(if (ControlService.instance != null) "ফোন কন্ট্রোল: চালু ✓"
+                else "ফোন কন্ট্রোল চালু করুন") { openAccessibility() })
         }
         AlertDialog.Builder(this)
             .setTitle("সেটিংস")
-            .setView(box)
+            .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Save") { _, _ ->
                 prefs.edit()
                     .putString("key", keyBox.text.toString().trim())
@@ -213,6 +216,18 @@ class MainActivity : Activity() {
                     .putBoolean("hd", hdBox.isChecked)
                     .apply()
                 Toast.makeText(this, "সেভ হয়েছে", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openAccessibility() {
+        AlertDialog.Builder(this)
+            .setTitle("ফোন কন্ট্রোল")
+            .setMessage(getString(R.string.access_description) +
+                "\n\nব্যাংকিং বা গোপন স্ক্রিনে ব্যবহার করবেন না। পরের পাতায় ZERO চালু করুন।")
+            .setPositiveButton("চালিয়ে যান") { _, _ ->
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
             .setNegativeButton("Cancel", null)
             .show()

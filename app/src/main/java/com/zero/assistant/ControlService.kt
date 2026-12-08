@@ -1,0 +1,158 @@
+package com.zero.assistant
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** Reads the screen and performs gestures. Enabled by the user in Android settings. */
+class ControlService : AccessibilityService() {
+    companion object {
+        @Volatile var instance: ControlService? = null
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private var stopButton: View? = null
+
+    override fun onServiceConnected() {
+        instance = this
+        if (CallState.active) showStopButton(true)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        showStopButton(false)
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    private fun overlayParams(width: Int, gravityValue: Int) = WindowManager.LayoutParams(
+        width, WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+    ).apply { gravity = gravityValue }
+
+    /** A small button over every app that ends the call and all actions. */
+    fun showStopButton(show: Boolean) {
+        main.post {
+            val windows = getSystemService(WindowManager::class.java)
+            if (show && stopButton == null) {
+                val button = Button(this).apply {
+                    text = "■ ZERO"
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.argb(190, 190, 30, 30))
+                    setOnClickListener {
+                        startService(Intent(this@ControlService, CallService::class.java)
+                            .setAction(CallService.END))
+                    }
+                }
+                val params = overlayParams(WindowManager.LayoutParams.WRAP_CONTENT,
+                    Gravity.END or Gravity.CENTER_VERTICAL)
+                runCatching { windows.addView(button, params); stopButton = button }
+            } else if (!show) {
+                stopButton?.let { runCatching { windows.removeView(it) } }
+                stopButton = null
+            }
+        }
+    }
+
+    /** Blocks the calling (background) thread until the user taps. No answer means no. */
+    fun confirm(question: String): Boolean {
+        val latch = CountDownLatch(1)
+        var allowed = false
+        var shown: View? = null
+        val windows = getSystemService(WindowManager::class.java)
+        main.post {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.rgb(20, 30, 45))
+                setPadding(40, 40, 40, 40)
+                addView(TextView(context).apply {
+                    text = question
+                    textSize = 18f
+                    setTextColor(Color.WHITE)
+                })
+                addView(Button(context).apply {
+                    text = "অনুমতি দিন"
+                    setOnClickListener { allowed = true; latch.countDown() }
+                })
+                addView(Button(context).apply {
+                    text = "না"
+                    setOnClickListener { latch.countDown() }
+                })
+            }
+            runCatching {
+                windows.addView(box,
+                    overlayParams(WindowManager.LayoutParams.MATCH_PARENT, Gravity.BOTTOM))
+                shown = box
+            }.onFailure { latch.countDown() }
+        }
+        latch.await(20, TimeUnit.SECONDS)
+        main.post { shown?.let { runCatching { windows.removeView(it) } } }
+        Thread.sleep(300)
+        return allowed && CallState.active
+    }
+
+    /** Visible nodes of the app in front, in reading order. */
+    fun nodes(): List<AccessibilityNodeInfo> {
+        val result = ArrayList<AccessibilityNodeInfo>()
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40 || result.size >= 400) return
+            if (node.isVisibleToUser) result.add(node)
+            for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
+        }
+        walk(rootInActiveWindow, 0)
+        return result
+    }
+
+    fun center(node: AccessibilityNodeInfo): Pair<Float, Float> {
+        val box = Rect()
+        node.getBoundsInScreen(box)
+        return box.exactCenterX() to box.exactCenterY()
+    }
+
+    fun gesture(x1: Float, y1: Float, x2: Float, y2: Float, millis: Long): Boolean {
+        val path = Path().apply {
+            moveTo(maxOf(0f, x1), maxOf(0f, y1))
+            if (x1 != x2 || y1 != y2) lineTo(maxOf(0f, x2), maxOf(0f, y2))
+        }
+        val description = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, millis))
+            .build()
+        val latch = CountDownLatch(1)
+        var done = false
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                done = true
+                latch.countDown()
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) = latch.countDown()
+        }
+        if (!dispatchGesture(description, callback, main)) return false
+        latch.await(3, TimeUnit.SECONDS)
+        return done
+    }
+
+    fun pressEnter(node: AccessibilityNodeInfo): Boolean =
+        Build.VERSION.SDK_INT >= 30 &&
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+}
