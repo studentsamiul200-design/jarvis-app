@@ -1,6 +1,7 @@
 package com.zero.assistant
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Bitmap
@@ -120,18 +121,22 @@ class ControlService : AccessibilityService() {
         return allowed && CallState.active
     }
 
-    /** Visible nodes of the app in front, in reading order. */
+    /** Visible nodes of the app in front. Only Messenger needs the slow, deep reading. */
     fun nodes(): List<AccessibilityNodeInfo> {
+        val deep = frontApp() == "com.facebook.orca"
+        setDeep(deep)
+        val maxDepth = if (deep) 80 else 40
+        val maxNodes = if (deep) 2000 else 500
         val result = ArrayList<AccessibilityNodeInfo>()
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 80 || result.size >= 2000) return
+            if (node == null || depth > maxDepth || result.size >= maxNodes) return
             if (node.isVisibleToUser) result.add(node)
             for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
         }
         val front = rootInActiveWindow
         walk(front, 0)
-        // some apps draw their content in a second window
-        if (result.count { it.text != null || it.contentDescription != null } < 5) {
+        // Messenger may draw its content in a second window
+        if (deep && result.count { it.text != null || it.contentDescription != null } < 5) {
             for (window in windows) {
                 if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
                 val root = window.root ?: continue
@@ -141,17 +146,26 @@ class ControlService : AccessibilityService() {
         return result
     }
 
+    private fun setDeep(deep: Boolean) {
+        val info = serviceInfo ?: return
+        val flag = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+        if ((info.flags and flag != 0) == deep) return
+        info.flags = if (deep) info.flags or flag else info.flags and flag.inv()
+        serviceInfo = info
+        Thread.sleep(400)
+    }
+
     fun frontApp(): String = rootInActiveWindow?.packageName?.toString() ?: ""
 
     fun keyboardVisible(): Boolean =
         windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
 
     /** Waits until the screen stops changing, instead of a fixed pause. */
-    fun settle(maxMillis: Long = 1200) {
+    fun settle(maxMillis: Long = 800) {
         val start = SystemClock.uptimeMillis()
-        Thread.sleep(200)
+        Thread.sleep(100)
         while (SystemClock.uptimeMillis() - start < maxMillis &&
-            SystemClock.uptimeMillis() - lastChange < 250) Thread.sleep(50)
+            SystemClock.uptimeMillis() - lastChange < 150) Thread.sleep(40)
     }
 
     /** JPEG of the screen and how much it was shrunk. Null if Android refuses. */

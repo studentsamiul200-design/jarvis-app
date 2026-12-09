@@ -29,25 +29,53 @@ class Quick(private val app: Context) {
 
     fun volume(args: JSONObject): JSONObject {
         val audio = app.getSystemService(AudioManager::class.java)
-        val stream = when (args.optString("stream")) {
-            "ring" -> AudioManager.STREAM_RING
-            "alarm" -> AudioManager.STREAM_ALARM
-            "call" -> AudioManager.STREAM_VOICE_CALL
-            else -> AudioManager.STREAM_MUSIC
+        val streams = when (args.optString("stream")) {
+            "ring" -> listOf(AudioManager.STREAM_RING)
+            "alarm" -> listOf(AudioManager.STREAM_ALARM)
+            "call" -> listOf(AudioManager.STREAM_VOICE_CALL)
+            "media" -> listOf(AudioManager.STREAM_MUSIC)
+            // not said: change both what plays music and what ZERO speaks through
+            else -> listOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_VOICE_CALL)
         }
-        val max = audio.getStreamMaxVolume(stream)
-        val now = audio.getStreamVolume(stream)
-        val step = maxOf(1, max / 6)
-        val target = when {
-            args.has("percent") -> (args.getInt("percent").coerceIn(0, 100) * max / 100.0).roundToInt()
-            args.optString("change") == "up" -> now + step
-            args.optString("change") == "down" -> now - step
-            args.optString("change") == "mute" -> 0
-            else -> return ok("volume is ${now * 100 / max} percent")
-        }.coerceIn(0, max)
-        audio.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI)
-        return ok("volume now ${audio.getStreamVolume(stream) * 100 / max} percent")
+        val change = args.optString("change")
+        if (!args.has("percent") && change !in listOf("up", "down", "mute")) {
+            return ok(streams.joinToString { "${name(it)} ${percent(audio, it)} percent" })
+        }
+        val report = streams.map { stream ->
+            val max = audio.getStreamMaxVolume(stream)
+            val now = audio.getStreamVolume(stream)
+            val step = maxOf(1, max / 5)
+            val target = when {
+                args.has("percent") -> (args.getInt("percent").coerceIn(0, 100) * max / 100.0).roundToInt()
+                change == "up" -> now + step
+                change == "down" -> now - step
+                else -> 0
+            }.coerceIn(0, max)
+            runCatching {
+                audio.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI)
+                // some phones and Bluetooth devices ignore a direct set, so step towards it
+                var tries = 0
+                while (audio.getStreamVolume(stream) != target && tries++ < max) {
+                    val direction = if (audio.getStreamVolume(stream) < target)
+                        AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                    audio.adjustStreamVolume(stream, direction, AudioManager.FLAG_SHOW_UI)
+                }
+            }.onFailure { Logs.add("ভলিউম: ${it.message}") }
+            "${name(stream)} was ${now * 100 / max}, now ${percent(audio, stream)} percent"
+        }
+        Logs.add("ভলিউম: ${report.joinToString()}")
+        return ok(report.joinToString())
     }
+
+    private fun name(stream: Int) = when (stream) {
+        AudioManager.STREAM_RING -> "ring"
+        AudioManager.STREAM_ALARM -> "alarm"
+        AudioManager.STREAM_VOICE_CALL -> "call"
+        else -> "media"
+    }
+
+    private fun percent(audio: AudioManager, stream: Int) =
+        audio.getStreamVolume(stream) * 100 / audio.getStreamMaxVolume(stream)
 
     private fun canWrite(): Boolean {
         if (Settings.System.canWrite(app)) return true

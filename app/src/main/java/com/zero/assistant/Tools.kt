@@ -6,8 +6,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,8 +17,11 @@ import org.json.JSONObject
 /** The functions Gemini may call. execute() must run on a background thread. */
 class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit) {
     private var lastNodes: List<AccessibilityNodeInfo> = emptyList()
-    private var imageScale = 1f
     private val quick = Quick(app)
+    // successful actions of this call, so that they can be saved as a routine
+    private val history = ArrayList<JSONObject>()
+    private var lastStep: JSONObject? = null
+    private val tasks = ArrayList<String>()
 
     companion object {
         private fun fn(name: String, description: String, vararg params: Pair<String, String>,
@@ -31,7 +36,7 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         }
 
         fun declarations(): JSONArray = JSONArray()
-            .put(fn("open_app", "Open an installed app. Use the name as shown on the phone.",
+            .put(fn("open_app", "Open an installed app. Use a name from the installed apps list. Fastest way to open anything.",
                 "name" to "STRING", required = listOf("name")))
             .put(fn("open_browser", "Open a URL or search words in ZERO's built-in browser.",
                 "query" to "STRING", required = listOf("query")))
@@ -57,6 +62,23 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
                 "start" to "STRING", "end" to "STRING", required = listOf("start")))
             .put(fn("paste", "Paste the clipboard into the focused field or the field with this id.",
                 "id" to "INTEGER"))
+            .put(fn("find_and_tap", "Search the whole list for these words, scrolling from the top, and tap them. Use when something is not on screen.",
+                "text" to "STRING", required = listOf("text")))
+            .put(fn("youtube_search", "Open search results in the YouTube app. Then tap the video to play.",
+                "query" to "STRING", required = listOf("query")))
+            .put(fn("media", "Control the music or video that is playing. action: play, pause, next or previous.",
+                "action" to "STRING", required = listOf("action")))
+            .put(fn("remember", "Keep a fact for future calls: a preference, a name, or where something is in an app.",
+                "fact" to "STRING", required = listOf("fact")))
+            .put(fn("forget", "Delete remembered facts or routines containing these words.",
+                "words" to "STRING", required = listOf("words")))
+            .put(fn("save_routine", "Save your last successful actions under a name. last_steps: how many of them.",
+                "name" to "STRING", "last_steps" to "INTEGER", required = listOf("name", "last_steps")))
+            .put(fn("run_routine", "Replay a learned routine at once. new_text replaces what it typed, for example another song.",
+                "name" to "STRING", "new_text" to "STRING", required = listOf("name")))
+            .put(fn("plan_tasks", "When the user gives several tasks at once, store them all first, one per line, in order.",
+                "tasks" to "STRING", required = listOf("tasks")))
+            .put(fn("task_done", "Mark the current task finished and get the next one."))
             .put(fn("go_to_bottom", "Scroll to the very end. Always use before reading the last or newest message."))
             .put(fn("look_screen", "Get a picture of the screen. Use when read_screen shows little or nothing."))
             .put(fn("torch", "Turn the flashlight on or off.", "on" to "BOOLEAN", required = listOf("on")))
@@ -81,19 +103,122 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             "imo", "android.gm", "viber", "signal", "instagram")
     }
 
-    fun execute(name: String, args: JSONObject): JSONObject = try {
-        when (name) {
-            "open_app" -> openApp(args.getString("name"))
-            "open_browser" -> openBrowser(args.getString("query"))
-            "chrome_search" -> openChrome(args.getString("query"))
-            "torch" -> quick.torch(args.getBoolean("on"))
-            "volume" -> quick.volume(args)
-            "brightness" -> quick.brightness(args)
-            "auto_rotate" -> quick.autoRotate(args.getBoolean("on"))
-            else -> control(name, args)
+    fun execute(name: String, args: JSONObject): JSONObject {
+        val started = System.currentTimeMillis()
+        lastStep = null
+        val result = try {
+            dispatch(name, args)
+        } catch (e: Exception) {
+            error("failed: ${e.message}")
         }
-    } catch (e: Exception) {
-        error("failed: ${e.message}")
+        if (result.optBoolean("ok") && name in replayable) {
+            history.add(lastStep ?: step(name, args))
+            while (history.size > 30) history.removeAt(0)
+        }
+        // shows in the log whether time goes to the phone or to the model
+        Logs.add("টুল $name: ${System.currentTimeMillis() - started} ms")
+        return result
+    }
+
+    private fun step(name: String, args: JSONObject) =
+        JSONObject().put("tool", name).put("args", JSONObject(args.toString()))
+
+    private val replayable = setOf("open_app", "open_browser", "chrome_search", "youtube_search",
+        "media", "torch", "volume", "brightness", "auto_rotate", "quick_setting", "tap",
+        "long_press", "type_text", "scroll", "swipe", "press_key", "go_to_bottom", "find_and_tap")
+
+    private fun dispatch(name: String, args: JSONObject): JSONObject = when (name) {
+        "open_app" -> openApp(args.getString("name"))
+        "open_browser" -> openBrowser(args.getString("query"))
+        "chrome_search" -> openChrome(args.getString("query"))
+        "youtube_search" -> youtube(args.getString("query"))
+        "media" -> media(args.getString("action"))
+        "torch" -> quick.torch(args.getBoolean("on"))
+        "volume" -> quick.volume(args)
+        "brightness" -> quick.brightness(args)
+        "auto_rotate" -> quick.autoRotate(args.getBoolean("on"))
+        "remember" -> {
+            Memory.remember(app, args.getString("fact"))
+            ok("remembered")
+        }
+        "forget" -> ok("removed ${Memory.forget(app, args.getString("words"))}")
+        "save_routine" -> saveRoutine(args.getString("name"), args.getInt("last_steps"))
+        "run_routine" -> runRoutine(args.getString("name"), args.optString("new_text"))
+        "plan_tasks" -> {
+            tasks.clear()
+            tasks.addAll(args.getString("tasks").lines().filter { it.isNotBlank() })
+            ok("do them one after another without asking; start with: ${tasks.firstOrNull()}")
+        }
+        "task_done" -> {
+            if (tasks.isNotEmpty()) tasks.removeAt(0)
+            ok(if (tasks.isEmpty()) "all tasks finished, report briefly"
+                else "${tasks.size} left, now do: ${tasks[0]}")
+        }
+        else -> control(name, args)
+    }
+
+    private fun saveRoutine(name: String, count: Int): JSONObject {
+        val steps = history.takeLast(count.coerceIn(1, 15))
+        if (steps.isEmpty()) return error("nothing to save yet")
+        Memory.saveRoutine(app, name, steps)
+        return ok("saved ${steps.size} steps as $name")
+    }
+
+    private fun runRoutine(name: String, newText: String): JSONObject {
+        val steps = Memory.routine(app, name)
+            ?: return error("no such routine").put("routines", JSONArray(Memory.routineNames(app)))
+        var replaced = false
+        for (i in 0 until steps.length()) {
+            if (!CallState.active) return error("stopped")
+            val item = steps.getJSONObject(i)
+            val tool = item.getString("tool")
+            val args = JSONObject(item.getJSONObject("args").toString())
+            if (newText.isNotEmpty() && !replaced &&
+                tool in listOf("type_text", "youtube_search", "open_browser", "chrome_search")) {
+                args.put(if (tool == "type_text") "text" else "query", newText)
+                replaced = true
+            }
+            val saved = args.optString("app")
+            val now = ControlService.instance?.frontApp().orEmpty()
+            if (saved.isNotEmpty() && !saved.equals(now, ignoreCase = true)) {
+                return error("step ${i + 1} expects $saved but $now is open. Finish by hand.")
+            }
+            val result = dispatch(tool, args)
+            if (!result.optBoolean("ok")) {
+                return error("step ${i + 1} ($tool) failed: ${result.optString("error")}. Finish by hand and save the routine again.")
+            }
+            // wait for the next screen before the next step
+            ControlService.instance?.settle(1500)
+        }
+        val result = ok("routine finished, verify the screen")
+        ControlService.instance?.let { result.put("screen", screen(it).opt("elements")) }
+        return result
+    }
+
+    private fun youtube(query: String): JSONObject {
+        launch(Intent(Intent.ACTION_VIEW,
+            Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(query)))
+            .setPackage("com.google.android.youtube"))
+        val result = ok("YouTube ${launchNote()}")
+        ControlService.instance?.let {
+            it.settle(2500)
+            result.put("screen", screen(it).opt("elements"))
+        }
+        return result
+    }
+
+    private fun media(action: String): JSONObject {
+        val code = when (action) {
+            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> return error("action must be play, pause, next or previous")
+        }
+        val audio = app.getSystemService(AudioManager::class.java)
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        return ok("$action sent to the player")
     }
 
     private fun ok(message: String) = JSONObject().put("ok", true).put("message", message)
@@ -110,18 +235,17 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         else "requested. If nothing appeared, the user must enable phone control in ZERO settings"
 
     private fun openApp(name: String): JSONObject {
-        val manager = app.packageManager
-        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = manager.queryIntentActivities(query, 0)
-            .map { it.loadLabel(manager).toString() to it.activityInfo.packageName }
-        val wanted = name.trim().lowercase()
-        val match = apps.firstOrNull { it.first.lowercase() == wanted }
-            ?: apps.firstOrNull { it.first.lowercase().startsWith(wanted) }
-            ?: apps.firstOrNull { it.first.lowercase().contains(wanted) }
-            ?: return error("not found").put("installed_apps", JSONArray(apps.map { it.first }.take(200)))
-        val intent = manager.getLaunchIntentForPackage(match.second) ?: return error("cannot open")
+        val found = Apps.find(app, name)
+            ?: return error("not installed. Use a name from the installed apps list.")
+        val intent = app.packageManager.getLaunchIntentForPackage(found.pack)
+            ?: return error("cannot open")
         launch(intent)
-        return ok("${match.first} ${launchNote()}")
+        val result = ok("${found.label} ${launchNote()}")
+        ControlService.instance?.let {
+            it.settle(1500)
+            result.put("screen", screen(it).opt("elements"))
+        }
+        return result
     }
 
     private fun toUrl(query: String): String {
@@ -159,9 +283,15 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         }
         // the keyboard hides part of the screen: one back press closes it
         if (name in listOf("read_screen", "tap", "long_press", "scroll", "swipe",
-                "go_to_bottom", "look_screen") && service.keyboardVisible()) {
+                "go_to_bottom", "look_screen", "find_and_tap") && service.keyboardVisible()) {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
             service.settle(900)
+            // old coordinates are wrong after the screen moved
+            if ((name == "tap" || name == "long_press") && args.has("x") &&
+                !args.has("id") && args.optString("text").isEmpty()) {
+                return error("the keyboard was closed and the screen moved; look again")
+                    .put("screen", screen(service).opt("elements"))
+            }
         }
         val result = when (name) {
             "read_screen" -> return screen(service)
@@ -169,6 +299,7 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             "quick_setting" -> return quick.quickSetting(service, args)
             "take_screenshot" -> return quick.screenshot(service)
             "go_to_bottom" -> goToBottom(service)
+            "find_and_tap" -> findAndTap(service, args.getString("text"))
             "tap" -> press(service, args, false)
             "long_press" -> press(service, args, true)
             "type_text" -> type(service, args)
@@ -251,6 +382,30 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         return ok("scrolled far, but there may still be more below")
     }
 
+    private fun findAndTap(service: ControlService, text: String): JSONObject {
+        fun visible() = service.nodes().any { ownLabel(it).contains(text, true) }
+        fun tapIt() = press(service, JSONObject().put("text", text), false).also { lastStep = null }
+        if (visible()) return tapIt()
+        val size = service.resources.displayMetrics
+        val x = size.widthPixels / 2f
+        val h = size.heightPixels.toFloat()
+        // first to the top, then page by page down
+        for (down in listOf(false, true)) {
+            var before = signature(service)
+            for (page in 0 until 12) {
+                if (!CallState.active) return error("stopped")
+                if (down) service.gesture(x, h * 0.70f, x, h * 0.35f, 300)
+                else service.gesture(x, h * 0.30f, x, h * 0.80f, 150)
+                service.settle(700)
+                if (visible()) return tapIt()
+                val after = signature(service)
+                if (after == before) break
+                before = after
+            }
+        }
+        return error("'$text' was not found in this list")
+    }
+
     private fun look(service: ControlService): JSONObject {
         if (!app.getSharedPreferences("zero", Context.MODE_PRIVATE).getBoolean("picture", true)) {
             return error("The user turned screen pictures off in settings.")
@@ -258,13 +413,12 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         if (moneyApps.any { service.frontApp().lowercase().contains(it) }) {
             return error("ZERO does not take pictures of banking or payment apps.")
         }
-        val (jpeg, scale) = service.picture()
+        val (jpeg, _) = service.picture()
             ?: return error("Android did not allow a picture of this screen")
-        imageScale = scale
         sendImage(jpeg)
         Thread.sleep(300)
-        return ok("The picture was sent to you. To tap something in it, give x,y in picture " +
-            "pixels with from_image=true.")
+        return ok("The picture was sent to you. To tap something in it, give x and y from 0 to " +
+            "1000 across the picture's width and height, with from_image=true.")
     }
 
     private fun byId(args: JSONObject): AccessibilityNodeInfo? =
@@ -290,11 +444,11 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             val all = service.nodes()
             var found = all.filter { ownLabel(it).equals(text, true) }
             if (found.isEmpty()) found = all.filter { ownLabel(it).contains(text, true) }
-            if (found.isEmpty()) return error("'$text' is not on the screen")
-            if (found.size > 1) {
+            if (found.isEmpty() && !args.has("x")) return error("'$text' is not on the screen")
+            if (found.size > 1 && !args.has("x")) {
                 return error("several matches, ask the user or use an id").put("screen", screen(service).opt("elements"))
             }
-            node = found[0]
+            node = if (found.size == 1) found[0] else null
         }
         val x: Float
         val y: Float
@@ -304,9 +458,16 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             y = point.second
         } else {
             if (!args.has("x") || !args.has("y")) return error("give id, text or x and y")
-            val scale = if (args.optBoolean("from_image")) imageScale else 1f
-            x = args.getInt("x") / scale
-            y = args.getInt("y") / scale
+            val size = service.resources.displayMetrics
+            val real = android.graphics.Point()
+            @Suppress("DEPRECATION")
+            service.getSystemService(android.view.WindowManager::class.java)
+                .defaultDisplay.getRealSize(real)
+            val fromImage = args.optBoolean("from_image")
+            x = if (fromImage) args.getInt("x") * maxOf(real.x, size.widthPixels) / 1000f
+                else args.getInt("x").toFloat()
+            y = if (fromImage) args.getInt("y") * maxOf(real.y, size.heightPixels) / 1000f
+                else args.getInt("y").toFloat()
             // find what is under the point, so risky buttons are still noticed
             node = service.nodes().lastOrNull {
                 val box = android.graphics.Rect()
@@ -331,9 +492,22 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         } else if (isSend(lower) && !long && !CallState.takeSendOrder()) {
             return error(askFirst)
         }
+        val screenSize = service.resources.displayMetrics
+        if (clickable != null && clickable != node) {
+            val box = android.graphics.Rect()
+            clickable.getBoundsInScreen(box)
+            if (box.width().toLong() * box.height() >
+                screenSize.widthPixels.toLong() * screenSize.heightPixels / 3) clickable = null
+        }
         val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
         val done = clickable?.performAction(action) == true ||
             service.gesture(x, y, x, y, if (long) 800L else 60L)
+        if (done) {
+            val saved = JSONObject().put("x", x.toInt()).put("y", y.toInt()).put("app", front)
+            val own = node?.let { ownLabel(it) }.orEmpty()
+            if (own.isNotEmpty()) saved.put("text", own)
+            lastStep = step(if (long) "long_press" else "tap", saved)
+        }
         return if (done) ok("pressed") else error("could not press")
     }
 

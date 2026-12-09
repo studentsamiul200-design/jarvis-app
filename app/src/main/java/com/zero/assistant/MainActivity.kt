@@ -79,6 +79,76 @@ class MainActivity : Activity() {
             addView(chatScroll, LinearLayout.LayoutParams(-1, 0, 1.4f))
         }
         setContentView(root)
+        scanApps(false)
+    }
+
+    /** Shows every app as it is read. Runs on first start and after apps change. */
+    private fun scanApps(force: Boolean) {
+        val view = TextView(this).apply { setPadding(48, 24, 48, 24); textSize = 15f }
+        Thread {
+            if (!force && !Apps.needsScan(applicationContext)) return@Thread
+            var dialog: AlertDialog? = null
+            val lines = ArrayDeque<String>()
+            runOnUiThread {
+                if (!isFinishing) dialog = AlertDialog.Builder(this)
+                    .setTitle("অ্যাপ স্ক্যান হচ্ছে...")
+                    .setView(view)
+                    .setPositiveButton("ঠিক আছে", null)
+                    .show()
+            }
+            val found = Apps.scan(applicationContext) { number, total, item ->
+                lines.addLast("$number/$total  ${item.label}")
+                if (lines.size > 8) lines.removeFirst()
+                val shown = lines.joinToString("\n")
+                runOnUiThread { view.text = shown }
+                Thread.sleep(25)
+            }
+            runOnUiThread {
+                dialog?.setTitle("স্ক্যান শেষ")
+                view.text = "মোট ${found.size}টা অ্যাপ সেভ হয়েছে"
+            }
+        }.start()
+    }
+
+    private fun editPersonality() {
+        val box = EditText(this).apply {
+            setText(Memory.personality(this@MainActivity))
+            textSize = 13f
+            gravity = Gravity.TOP
+        }
+        AlertDialog.Builder(this)
+            .setTitle("পার্সোনালিটি (পরের কল থেকে)")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Save") { _, _ -> Memory.setPersonality(this, box.text.toString()) }
+            .setNeutralButton("আসলটা ফেরাও") { _, _ -> Memory.setPersonality(this, null) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun pickPersonalityFile() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("text/*"), 2)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data
+        if (requestCode != 2 || resultCode != RESULT_OK || uri == null) return
+        runCatching {
+            val text = contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+            Memory.setPersonality(this, text)
+            Toast.makeText(this, "পার্সোনালিটি বসেছে", Toast.LENGTH_SHORT).show()
+        }.onFailure { Logs.add("ফাইল পড়া যায়নি: ${it.message}") }
+    }
+
+    private fun showMemory() {
+        AlertDialog.Builder(this)
+            .setTitle("ZERO-র স্মৃতি")
+            .setMessage(Memory.describe(this))
+            .setPositiveButton("Close", null)
+            .setNeutralButton("সব মুছুন") { _, _ -> Memory.clear(this) }
+            .show()
     }
 
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
@@ -184,6 +254,11 @@ class MainActivity : Activity() {
             setSingleLine()
             setText(prefs.getString("model", CallService.DEFAULT_MODEL))
         }
+        val nameBox = EditText(this).apply {
+            hint = "আপনার নাম"
+            setSingleLine()
+            setText(prefs.getString("user", ""))
+        }
         val voiceBox = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item, voices)
@@ -205,12 +280,17 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
             addView(keyBox)
+            addView(nameBox)
             addView(modelBox)
             addView(TextView(this@MainActivity).apply { text = "পুরুষ কণ্ঠ (পরের কল থেকে)" })
             addView(voiceBox)
             addView(hdBox)
             addView(searchBox)
             addView(pictureBox)
+            addView(button("পার্সোনালিটি এডিট") { editPersonality() })
+            addView(button("পার্সোনালিটি ফাইল বসান") { pickPersonalityFile() })
+            addView(button("স্মৃতি দেখুন") { showMemory() })
+            addView(button("অ্যাপ আবার স্ক্যান") { scanApps(true) })
             addView(button(if (ControlService.instance != null) "ফোন কন্ট্রোল: চালু ✓"
                 else "ফোন কন্ট্রোল চালু করুন") { openAccessibility() })
         }
@@ -220,6 +300,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Save") { _, _ ->
                 prefs.edit()
                     .putString("key", keyBox.text.toString().trim())
+                    .putString("user", nameBox.text.toString().trim())
                     .putString("model", modelBox.text.toString().trim()
                         .removePrefix("models/").ifEmpty { CallService.DEFAULT_MODEL })
                     .putString("voice", voices[voiceBox.selectedItemPosition])
