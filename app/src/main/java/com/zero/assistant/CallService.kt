@@ -97,9 +97,12 @@ class CallService : Service() {
                 override fun onReady() = post { ready() }
                 override fun onAudio(data: ByteArray) = post { audio.play(data) }
                 override fun onInterrupted() = post { audio.interrupt(); CallState.endTurn() }
-                override fun onTurnComplete() = post { CallState.endTurn() }
+                override fun onTurnComplete() = post {
+                    CallState.endTurn()
+                    worker.execute { tools.turnDone() }
+                }
                 override fun onText(who: String, text: String) = post {
-                    if (who != "ZERO") CallState.hear(text)
+                    if (who != "ZERO") worker.execute { tools.heard(text) }
                     CallState.addText(who, text)
                 }
                 override fun onResumeHandle(handle: String) = post { resumeHandle = handle }
@@ -138,6 +141,12 @@ class CallService : Service() {
             Logs.add("অডিও এরর: ${e.message}")
             end("অডিও এরর, লগ দেখুন")
             return
+        }
+        // on a new call ZERO speaks first; not again after a reconnect
+        if (CallState.startedAt == 0L) {
+            client?.sendText("(The call has just connected. You speak first: greet your Chief " +
+                "in character, in Bangla, ask how things are going. One or two lively " +
+                "sentences, different from last time. No tools.)")
         }
         readyAt = SystemClock.elapsedRealtime()
         if (CallState.startedAt == 0L) CallState.startedAt = readyAt

@@ -50,7 +50,12 @@ object Memory {
     @Synchronized
     fun saveRoutine(context: Context, name: String, steps: List<JSONObject>) {
         val data = load(context)
-        data.getJSONObject("routines").put(name, JSONArray(steps))
+        val routines = data.getJSONObject("routines")
+        routines.remove(name)
+        routines.put(name, JSONArray(steps))
+        // keep the newest ones
+        val names = routines.keys().asSequence().toList()
+        names.take(maxOf(0, names.size - 40)).forEach { routines.remove(it) }
         save(context, data)
     }
 
@@ -61,6 +66,20 @@ object Memory {
     @Synchronized
     fun routineNames(context: Context): List<String> =
         load(context).getJSONObject("routines").keys().asSequence().toList()
+
+    private fun words(text: String) =
+        text.lowercase().split(Regex("[^\\p{L}\\p{M}\\p{N}]+")).filter { it.length > 1 }.toSet()
+
+    /** A routine whose request used nearly the same words. */
+    @Synchronized
+    fun similar(context: Context, request: String): String? {
+        val wanted = words(request)
+        if (wanted.size < 2) return null
+        return routineNames(context).firstOrNull {
+            val have = words(it)
+            (wanted intersect have).size.toDouble() / (wanted union have).size >= 0.75
+        }
+    }
 
     @Synchronized
     fun describe(context: Context): String {
@@ -89,10 +108,11 @@ object Memory {
         val today = LocalDate.now()
         val age = Period.between(LocalDate.of(2026, 12, 8), today)
         val user = context.getSharedPreferences("zero", Context.MODE_PRIVATE)
-            .getString("user", "").orEmpty()
+            .getString("user", "").orEmpty().ifEmpty { "Samiul Islam" }
         return personality(context) +
             "\n\nToday is $today. Your age: ${age.years} years, ${age.months} months, ${age.days} days." +
-            (if (user.isNotEmpty()) "\nThe user, your creator, is named $user." else "") +
+            "\nYour creator is Samiul Islam (সামিউল ইসলাম). If anyone asks who made you, say " +
+            "his name proudly. The user's name is $user." +
             "\n\n" + describe(context) +
             "\n\nInstalled apps: " + Apps.all(context).joinToString(", ") { it.label }
     }

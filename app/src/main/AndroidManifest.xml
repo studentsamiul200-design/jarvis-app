@@ -28,10 +28,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity
-            android:name=".BrowserActivity"
-            android:exported="false"
-            android:launchMode="singleTop" />
         <service
             android:name=".ControlService"
             android:exported="true"

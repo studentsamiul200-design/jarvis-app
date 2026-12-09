@@ -22,6 +22,13 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
     private val history = ArrayList<JSONObject>()
     private var lastStep: JSONObject? = null
     private val tasks = ArrayList<String>()
+    // what the user said and what was done for it, saved automatically as a routine
+    private val utterance = StringBuilder()
+    private val episode = ArrayList<JSONObject>()
+    private var episodeClosed = false
+    private var suggested = false
+    private var lastCall = ""
+    private var repeats = 0
 
     companion object {
         private fun fn(name: String, description: String, vararg params: Pair<String, String>,
@@ -38,9 +45,7 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         fun declarations(): JSONArray = JSONArray()
             .put(fn("open_app", "Open an installed app. Use a name from the installed apps list. Fastest way to open anything.",
                 "name" to "STRING", required = listOf("name")))
-            .put(fn("open_browser", "Open a URL or search words in ZERO's built-in browser.",
-                "query" to "STRING", required = listOf("query")))
-            .put(fn("chrome_search", "Open a URL or search words in Google Chrome. Use only when the user asks for Chrome.",
+            .put(fn("chrome_search", "All web browsing, in Google Chrome. For a known website give its address such as f-droid.org, not search words. Returns the page.",
                 "query" to "STRING", required = listOf("query")))
             .put(fn("read_screen", "List what is on the screen now, with an id for every element."))
             .put(fn("tap", "Tap an element by id or visible text, or a point x,y.",
@@ -48,8 +53,9 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
                 "from_image" to "BOOLEAN"))
             .put(fn("long_press", "Long press an element by id or visible text, or a point x,y.",
                 "id" to "INTEGER", "text" to "STRING", "x" to "INTEGER", "y" to "INTEGER"))
-            .put(fn("type_text", "Write into a text field. submit=true presses enter or search. append=true keeps the old text.",
+            .put(fn("type_text", "Write into a text field. send=true then presses the send button (messages, comments). submit=true presses enter or search. append=true keeps the old text.",
                 "text" to "STRING", "id" to "INTEGER", "submit" to "BOOLEAN", "append" to "BOOLEAN",
+                "send" to "BOOLEAN",
                 required = listOf("text")))
             .put(fn("scroll", "Show more content. direction: up, down, left or right.",
                 "direction" to "STRING", required = listOf("direction")))
@@ -79,6 +85,7 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             .put(fn("plan_tasks", "When the user gives several tasks at once, store them all first, one per line, in order.",
                 "tasks" to "STRING", required = listOf("tasks")))
             .put(fn("task_done", "Mark the current task finished and get the next one."))
+            .put(fn("send_message", "Press the send button for the text already written. Works with the keyboard open."))
             .put(fn("go_to_bottom", "Scroll to the very end. Always use before reading the last or newest message."))
             .put(fn("look_screen", "Get a picture of the screen. Use when read_screen shows little or nothing."))
             .put(fn("torch", "Turn the flashlight on or off.", "on" to "BOOLEAN", required = listOf("on")))
@@ -93,8 +100,7 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
                 required = listOf("name")))
 
         private val riskyWords = setOf("pay", "payment", "delete", "remove", "buy",
-            "purchase", "order", "checkout", "confirm", "transfer", "uninstall", "post",
-            "publish", "call", "submit")
+            "purchase", "order", "checkout", "confirm", "transfer", "uninstall", "call")
         private val riskyBangla = listOf("মুছ", "ডিলিট", "পেমেন্ট", "কিনুন", "অর্ডার", "নিশ্চিত")
         private val moneyApps = listOf("bkash", "nagad", "konasl", "upay", "rocket", "bank",
             "wallet", "paypal", "paisa")
@@ -103,7 +109,43 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             "imo", "android.gm", "viber", "signal", "instagram")
     }
 
+    /** Words of the user, as they are transcribed. */
+    fun heard(text: String) {
+        utterance.append(text)
+        repeats = 0
+        lastCall = ""
+    }
+
+    /** The model finished answering: keep what worked for next time. */
+    fun turnDone() {
+        val name = utterance.toString().trim().replace(Regex("\\s+"), " ").take(80)
+        if (episode.size >= 2 && name.length >= 6) {
+            Memory.saveRoutine(app, name, episode.toList())
+            Logs.add("রুটিন সেভ হলো (${episode.size} ধাপ)")
+        }
+        episode.clear()
+        utterance.setLength(0)
+        episodeClosed = false
+        suggested = false
+    }
+
     fun execute(name: String, args: JSONObject): JSONObject {
+        val call = name + args.toString()
+        repeats = if (call == lastCall) repeats + 1 else 0
+        lastCall = call
+        if (repeats >= 2 && name in loopProne) {
+            return error("You have tried exactly this several times. Stop. Tell the user once " +
+                "what is blocking you and wait for them.")
+        }
+        if (!suggested && episode.isEmpty() && name in replayable) {
+            suggested = true
+            val known = Memory.similar(app, utterance.toString())
+            if (known != null) {
+                lastCall = ""
+                return error("A learned routine looks like this request: '$known'. If it is the " +
+                    "same task call run_routine with that name, otherwise repeat your call.")
+            }
+        }
         val started = System.currentTimeMillis()
         lastStep = null
         val result = try {
@@ -111,14 +153,23 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         } catch (e: Exception) {
             error("failed: ${e.message}")
         }
+        // never learn sending: a replay must not post an old message by itself
+        if (name == "send_message" || args.optBoolean("send")) episodeClosed = true
         if (result.optBoolean("ok") && name in replayable) {
-            history.add(lastStep ?: step(name, args))
+            val done = lastStep ?: step(name, args)
+            history.add(done)
             while (history.size > 30) history.removeAt(0)
+            val front = ControlService.instance?.frontApp().orEmpty().lowercase()
+            if (moneyApps.any { front.contains(it) }) episodeClosed = true
+            if (!episodeClosed && episode.size < 15) episode.add(done)
         }
         // shows in the log whether time goes to the phone or to the model
         Logs.add("টুল $name: ${System.currentTimeMillis() - started} ms")
         return result
     }
+
+    private val loopProne = setOf("tap", "find_and_tap", "type_text", "send_message",
+        "chrome_search", "youtube_search", "run_routine")
 
     private fun step(name: String, args: JSONObject) =
         JSONObject().put("tool", name).put("args", JSONObject(args.toString()))
@@ -129,7 +180,7 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
 
     private fun dispatch(name: String, args: JSONObject): JSONObject = when (name) {
         "open_app" -> openApp(args.getString("name"))
-        "open_browser" -> openBrowser(args.getString("query"))
+        "open_browser" -> openChrome(args.getString("query"))
         "chrome_search" -> openChrome(args.getString("query"))
         "youtube_search" -> youtube(args.getString("query"))
         "media" -> media(args.getString("action"))
@@ -182,6 +233,13 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             val now = ControlService.instance?.frontApp().orEmpty()
             if (saved.isNotEmpty() && !saved.equals(now, ignoreCase = true)) {
                 return error("step ${i + 1} expects $saved but $now is open. Finish by hand.")
+            }
+            // wait for the saved words to appear before touching the screen
+            val words = args.optString("text")
+            val service = ControlService.instance
+            if (service != null && tool in listOf("tap", "long_press") && words.isNotEmpty()) {
+                var waited = 0
+                while (waited++ < 8 && findByText(service, words).isEmpty()) Thread.sleep(300)
             }
             val result = dispatch(tool, args)
             if (!result.optBoolean("ok")) {
@@ -257,22 +315,15 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         }
     }
 
-    private fun openBrowser(query: String): JSONObject {
-        launch(Intent(app, BrowserActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            .putExtra("url", toUrl(query)))
-        val result = ok("browser ${launchNote()}")
+    private fun openChrome(query: String): JSONObject {
+        launch(Intent(Intent.ACTION_VIEW, Uri.parse(toUrl(query))).setPackage("com.android.chrome"))
+        val result = ok("Chrome ${launchNote()}")
         ControlService.instance?.let {
-            Thread.sleep(1200) // let the page start loading
+            Thread.sleep(900) // let the page start loading
             it.settle(3000)
             result.put("screen", screen(it).opt("elements"))
         }
         return result
-    }
-
-    private fun openChrome(query: String): JSONObject {
-        launch(Intent(Intent.ACTION_VIEW, Uri.parse(toUrl(query))).setPackage("com.android.chrome"))
-        return ok("Chrome ${launchNote()}")
     }
 
     private fun control(name: String, args: JSONObject): JSONObject {
@@ -281,24 +332,15 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         if (app.getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
             return error("The phone is locked.")
         }
-        // the keyboard hides part of the screen: one back press closes it
-        if (name in listOf("read_screen", "tap", "long_press", "scroll", "swipe",
-                "go_to_bottom", "look_screen", "find_and_tap") && service.keyboardVisible()) {
-            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            service.settle(900)
-            // old coordinates are wrong after the screen moved
-            if ((name == "tap" || name == "long_press") && args.has("x") &&
-                !args.has("id") && args.optString("text").isEmpty()) {
-                return error("the keyboard was closed and the screen moved; look again")
-                    .put("screen", screen(service).opt("elements"))
-            }
-        }
+        // close the keyboard before moving the page; taps handle it themselves
+        if (name in listOf("scroll", "swipe", "go_to_bottom")) hideKeyboard(service)
         val result = when (name) {
             "read_screen" -> return screen(service)
             "look_screen" -> return look(service)
             "quick_setting" -> return quick.quickSetting(service, args)
             "take_screenshot" -> return quick.screenshot(service)
             "go_to_bottom" -> goToBottom(service)
+            "send_message" -> send(service)
             "find_and_tap" -> findAndTap(service, args.getString("text"))
             "tap" -> press(service, args, false)
             "long_press" -> press(service, args, true)
@@ -318,6 +360,65 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             result.put("screen", screen(service).opt("elements"))
         }
         return result
+    }
+
+    private fun hideKeyboard(service: ControlService) {
+        if (!service.keyboardVisible()) return
+        service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        service.settle(900)
+    }
+
+    private fun clickableOf(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
+        var current: AccessibilityNodeInfo? = node
+        while (current != null && !current.isClickable) current = current.parent
+        return current ?: node
+    }
+
+    /** Exact words first, then partial. Texts inside one button count once. */
+    private fun findByText(service: ControlService, text: String): List<AccessibilityNodeInfo> {
+        fun search(): List<AccessibilityNodeInfo> {
+            val all = service.nodes()
+            var found = all.filter { ownLabel(it).equals(text, true) }
+            if (found.isEmpty()) found = all.filter { ownLabel(it).contains(text, true) }
+            return found.distinctBy {
+                val box = android.graphics.Rect()
+                clickableOf(it).getBoundsInScreen(box)
+                box.flattenToString()
+            }
+        }
+        return search().ifEmpty { service.deeply { search() } }
+    }
+
+    private fun sendButton(service: ControlService): AccessibilityNodeInfo? {
+        val words = Regex("^(send( message| comment| reply| sms)?|post|পাঠান|পাঠাও|সেন্ড)$",
+            RegexOption.IGNORE_CASE)
+        fun search() = service.nodes().filter {
+            val id = it.viewIdResourceName?.substringAfterLast('/')?.lowercase() ?: ""
+            !it.isEditable && (words.matches(ownLabel(it)) ||
+                id.contains("send") && !id.contains("voice") && !id.contains("money"))
+        }.maxByOrNull { service.center(it).second }
+        return search() ?: service.deeply { search() }
+    }
+
+    private fun send(service: ControlService): JSONObject {
+        if (moneyApps.any { service.frontApp().lowercase().contains(it) }) {
+            return error("this is a payment app; use tap, the user will be asked")
+        }
+        val field = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val before = field?.text?.toString().orEmpty()
+        val button = sendButton(service)
+            ?: return error("no send button found. Use look_screen and tap it in the picture.")
+        val (x, y) = service.center(button)
+        val done = !service.underStopButton(x, y) && service.gesture(x, y, x, y, 60) ||
+            clickableOf(button).performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        if (!done) return error("could not press send")
+        service.settle(1500)
+        if (field == null || before.isEmpty() || !field.refresh()) {
+            return ok("pressed send; check the screen before saying it was sent")
+        }
+        val left = if (field.isShowingHintText) "" else field.text?.toString().orEmpty()
+        return if (left != before) ok("sent: the text box is empty now")
+        else error("pressed send but the text is still in the box")
     }
 
     private fun ownLabel(node: AccessibilityNodeInfo): String =
@@ -384,6 +485,7 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
 
     private fun findAndTap(service: ControlService, text: String): JSONObject {
         fun visible() = service.nodes().any { ownLabel(it).contains(text, true) }
+        if (!visible()) hideKeyboard(service)
         fun tapIt() = press(service, JSONObject().put("text", text), false).also { lastStep = null }
         if (visible()) return tapIt()
         val size = service.resources.displayMetrics
@@ -430,8 +532,6 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             riskyBangla.any { lower.contains(it) }
     }
 
-    private val askFirst = "The user has not said to send. Ask them; they only need to say 'send'."
-
     private fun isSend(text: String): Boolean =
         text.split(Regex("[^\\p{L}\\p{M}]+")).any { it == "send" } ||
             text.contains("সেন্ড") || text.contains("পাঠা")
@@ -441,14 +541,24 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         val text = args.optString("text").trim()
         if (args.has("id") && node == null) return error("that id is gone, call read_screen again")
         if (node == null && text.isNotEmpty()) {
-            val all = service.nodes()
-            var found = all.filter { ownLabel(it).equals(text, true) }
-            if (found.isEmpty()) found = all.filter { ownLabel(it).contains(text, true) }
+            val found = findByText(service, text)
             if (found.isEmpty() && !args.has("x")) return error("'$text' is not on the screen")
             if (found.size > 1 && !args.has("x")) {
-                return error("several matches, ask the user or use an id").put("screen", screen(service).opt("elements"))
+                return error("several matches, pick an id from this list")
+                    .put("screen", screen(service).opt("elements"))
             }
             node = if (found.size == 1) found[0] else null
+        }
+        // only if the keyboard covers the target, close it first
+        val top = service.keyboardTop()
+        if (top != null) {
+            val targetY = node?.let { service.center(it).second } ?: args.optInt("y").toFloat()
+            if (targetY >= top) {
+                hideKeyboard(service)
+                if (node == null || !node.refresh()) {
+                    return error("the keyboard was closed and the screen moved; read it again")
+                }
+            }
         }
         val x: Float
         val y: Float
@@ -489,8 +599,6 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
             if (!service.confirm("ZERO \"${words.trim().take(60)}\" চাপতে চায়। অনুমতি দেবেন?")) {
                 return error("the user did not allow this")
             }
-        } else if (isSend(lower) && !long && !CallState.takeSendOrder()) {
-            return error(askFirst)
         }
         val screenSize = service.resources.displayMetrics
         if (clickable != null && clickable != node) {
@@ -500,8 +608,10 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
                 screenSize.widthPixels.toLong() * screenSize.heightPixels / 3) clickable = null
         }
         val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
-        val done = clickable?.performAction(action) == true ||
-            service.gesture(x, y, x, y, if (long) 800L else 60L)
+        // a real touch works where apps ignore the accessibility click
+        val done = !service.underStopButton(x, y) &&
+            service.gesture(x, y, x, y, if (long) 800L else 60L) ||
+            clickable?.performAction(action) == true
         if (done) {
             val saved = JSONObject().put("x", x.toInt()).put("y", y.toInt()).put("app", front)
             val own = node?.let { ownLabel(it) }.orEmpty()
@@ -513,8 +623,18 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
 
     private fun inputField(service: ControlService, args: JSONObject): AccessibilityNodeInfo? {
         if (args.has("id")) return byId(args)?.takeIf { it.isEditable }
-        val inputs = service.nodes().filter { it.isEditable }
-        return inputs.firstOrNull { it.isFocused } ?: inputs.firstOrNull()
+        fun search(): AccessibilityNodeInfo? {
+            service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                ?.let { return it }
+            val inputs = service.nodes().filter { it.isEditable }
+            return inputs.firstOrNull { it.isFocused } ?: inputs.firstOrNull()
+        }
+        // a field often appears a moment after the tap that opened it
+        for (attempt in 0 until 5) {
+            search()?.let { return it }
+            Thread.sleep(300)
+        }
+        return service.deeply { search() }
     }
 
     private fun type(service: ControlService, args: JSONObject): JSONObject {
@@ -529,11 +649,13 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
         if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)) {
             return error("this field did not accept text")
         }
+        val target = field.packageName?.toString() ?: ""
+        val chat = messagingApps.any { target.contains(it) }
+        if (args.optBoolean("send") || args.optBoolean("submit") && chat) {
+            service.settle(600) // the send button appears once there is text
+            return send(service)
+        }
         if (args.optBoolean("submit")) {
-            val target = field.packageName?.toString() ?: ""
-            if (messagingApps.any { target.contains(it) } && !CallState.takeSendOrder()) {
-                return error("typed, but not sent. $askFirst")
-            }
             Thread.sleep(300)
             field.refresh()
             if (!service.pressEnter(field)) return ok("typed, but enter did not work: tap the search button")

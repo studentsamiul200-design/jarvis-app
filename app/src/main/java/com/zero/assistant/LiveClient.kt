@@ -83,12 +83,18 @@ class LiveClient(
             "Be fast: act at once, speak little while working. Never say you are doing " +
             "something, such as going back, without calling the tool in the same turn. " +
             "If you land on an ad or a wrong page, say so, then really leave and verify. " +
+            "Never say the same sentence twice in a row. If something fails twice, say it " +
+            "once and wait. " +
             "For the last or newest message call go_to_bottom first. If read_screen shows " +
             "little although the app has content, call look_screen. " +
-            "Send a message only when the user has said to send it; then do it without " +
-            "asking again. " +
+            "MESSAGES AND COMMENTS: when the user wants something said, written to someone, " +
+            "replied, commented or sent, type it with send=true, or call send_message, at " +
+            "once and without asking. Only when they ask you to just write or keep a draft, " +
+            "do not send. Send only for the user's spoken request. " +
+            "WEB: always use chrome_search. To visit a site, give its address, then check " +
+            "that the page is really that site. " +
             if (useSearch) "Use Google Search for current information."
-            else "For current information, call open_browser with a search, then answer from " +
+            else "For current information, call chrome_search, then answer from " +
                 "the screen it returns. If you cannot see the page, say so and do not guess."
         val speech = JSONObject().put("voiceConfig", JSONObject()
             .put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)))
@@ -161,6 +167,11 @@ class LiveClient(
             .put("data", Base64.encodeToString(pcm, Base64.NO_WRAP))
             .put("mimeType", "audio/pcm;rate=16000")
         socket?.send(JSONObject().put("realtimeInput", JSONObject().put("audio", audio)).toString())
+    }
+
+    fun sendText(text: String) {
+        if (!ready || closed) return
+        socket?.send(JSONObject().put("realtimeInput", JSONObject().put("text", text)).toString())
     }
 
     fun sendImage(jpeg: ByteArray) {

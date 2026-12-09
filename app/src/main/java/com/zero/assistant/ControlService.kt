@@ -37,6 +37,7 @@ class ControlService : AccessibilityService() {
     private val main = Handler(Looper.getMainLooper())
     private var stopButton: View? = null
     @Volatile private var lastChange = 0L
+    @Volatile private var forceDeep = false
 
     override fun onServiceConnected() {
         instance = this
@@ -123,10 +124,10 @@ class ControlService : AccessibilityService() {
 
     /** Visible nodes of the app in front. Only Messenger needs the slow, deep reading. */
     fun nodes(): List<AccessibilityNodeInfo> {
-        val deep = frontApp() == "com.facebook.orca"
+        val deep = forceDeep || frontApp() == "com.facebook.orca"
         setDeep(deep)
         val maxDepth = if (deep) 80 else 40
-        val maxNodes = if (deep) 2000 else 500
+        val maxNodes = if (deep) 1500 else 500
         val result = ArrayList<AccessibilityNodeInfo>()
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > maxDepth || result.size >= maxNodes) return
@@ -153,6 +154,33 @@ class ControlService : AccessibilityService() {
         info.flags = if (deep) info.flags or flag else info.flags and flag.inv()
         serviceInfo = info
         Thread.sleep(400)
+    }
+
+    /** One slow, thorough look, for when the normal one did not find something. */
+    fun <T> deeply(block: () -> T): T {
+        forceDeep = true
+        try {
+            return block()
+        } finally {
+            forceDeep = false
+        }
+    }
+
+    /** Top edge of the keyboard, or null when it is closed. */
+    fun keyboardTop(): Int? {
+        val window = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            ?: return null
+        val box = Rect()
+        window.getBoundsInScreen(box)
+        return box.top
+    }
+
+    /** A real touch there would hit our own stop button. */
+    fun underStopButton(x: Float, y: Float): Boolean {
+        val button = stopButton ?: return false
+        val at = IntArray(2)
+        button.getLocationOnScreen(at)
+        return x >= at[0] && x <= at[0] + button.width && y >= at[1] && y <= at[1] + button.height
     }
 
     fun frontApp(): String = rootInActiveWindow?.packageName?.toString() ?: ""
