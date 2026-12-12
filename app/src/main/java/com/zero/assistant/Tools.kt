@@ -390,7 +390,7 @@ class Tools(private val app: Context, private val sendImage: (ByteArray) -> Unit
     }
 
     private fun sendButton(service: ControlService): AccessibilityNodeInfo? {
-        val words = Regex("^(send( message| comment| reply| sms)?|post|পাঠান|পাঠাও|সেন্ড)$",
+        val words = Regex("^(send( message| comment| reply| sms)?(\\W.*)?|post|পাঠান|পাঠাও|সেন্ড)$",
             RegexOption.IGNORE_CASE)
         fun search() = service.nodes().filter {
             val id = it.viewIdResourceName?.substringAfterLast('/')?.lowercase() ?: ""
